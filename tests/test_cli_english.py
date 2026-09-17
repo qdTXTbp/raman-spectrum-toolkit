@@ -81,7 +81,7 @@ run("--batch", ["--batch", d, "--out", d])
 run("--pair", ["--pair", csv1])
 run("--db-match", ["--db-match", csv1])
 run("--overlay", ["--overlay", d, "--out", d])
-run("--no-peak-dash", ["--png", "--no-peak-dash", "--out", d, csv1])
+run("--no-peak-dash", ["--png", "--no-peak-dash", "--no-peak-labels", "--out", d, csv1])
 run("--cache-limit", ["--cache-limit"])
 
 # 命令行子进程会把 --lang 写进 ini，这里清掉，避免自测污染用户设置

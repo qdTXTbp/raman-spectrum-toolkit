@@ -27,13 +27,13 @@
 | 类别 | 能做什么 |
 | --- | --- |
 | **格式转换** | `.jws`/CSV/SPC/JCAMP-DX/TXT → CSV、**带图的 Excel**、PNG 曲线图、峰列表、JCAMP-DX |
-| **峰分析** | 自动找峰并标注峰位（**峰位带波长虚线，自动峰与手动峰都有**）、手动补标、高斯/洛伦兹/伪 Voigt 峰拟合、峰位检索 |
+| **峰分析** | 自动找峰并标注峰位（**峰位带波长虚线**）、**标错的峰连同自动峰一起右键删除、可一键恢复**、手动补标、高斯/洛伦兹/伪 Voigt 峰拟合、峰位检索；峰位数值可一键隐藏 |
 | **未知谱鉴定** | 不知道样品是什么？拿它的峰去整个参考库比对，按可信度给出候选矿物 + 峰位对照 |
 | **参考谱库** | 在线检索 ROD、按矿物批量抓取 RRUFF 数据包（拉曼 / 红外 / XRD / 化学成分），导出为本地库 |
 | **配对比较** | 实测谱 ↔ 标准谱手动/自动配对，输出峰位匹配 F1、相关系数、谱角与对照报告图 |
 | **预处理** | 尖峰（宇宙射线）去除、基线校正、平滑、导数、归一化、拉曼位移校准 |
 | **统计分析** | 层次聚类 + PCA、二维成像热图、平均/相减、谱段替换、交互式 A−k·B 找平 |
-| **多谱对照** | **瀑布图**（纵向错开，看有哪些峰）+ **多数据图叠加**（同轴叠画、**每条数据集一种颜色**、可导出 PNG，看谱型像不像） |
+| **多谱对照** | **瀑布图**（纵向错开，看有哪些峰）+ **多数据图叠加**（同轴叠画、**每条数据集一种颜色**、横坐标自动取各条的**交集**、可隐藏峰位数值、导出 PNG） |
 | **批量与报告** | 整目录批处理 + 汇总表、自包含 HTML 分析报告（图片内嵌，可打印成 PDF） |
 
 <table>
@@ -145,13 +145,13 @@ The GUI, CLI, reports and manuals are **fully bilingual (Chinese / English)**.
 | Area | Capability |
 | --- | --- |
 | **Conversion** | `.jws` / CSV / SPC / JCAMP-DX / TXT → CSV, **Excel with embedded chart**, PNG plot, peak table, JCAMP-DX |
-| **Peak analysis** | automatic peak detection with position labels (**each peak gets a dashed line down to the x axis — for manual peaks too**), manual peak annotation, Gaussian / Lorentzian / pseudo-Voigt fitting, peak-position search |
+| **Peak analysis** | automatic peak detection with position labels (**each peak gets a dashed line down to the x axis**), **right-click to delete a wrong peak — automatic ones included — and restore them all with one click**, manual annotation, Gaussian / Lorentzian / pseudo-Voigt fitting, peak-position search; peak values can be hidden |
 | **Unknown spectra** | identify a spectrum whose mineral you do not know by matching its peaks against a whole reference library, with confidence ranking and a peak-by-peak comparison |
 | **Reference libraries** | search ROD online, bulk-fetch RRUFF packages (Raman / IR / XRD / chemistry), export them into a local library |
 | **Pairing** | measured ↔ reference pairing (manual or automatic) with peak-match F1, correlation, spectral angle, and a comparison report figure |
 | **Preprocessing** | spike (cosmic ray) removal, baseline correction, smoothing, derivative, normalization, Raman shift calibration |
 | **Statistics** | hierarchical clustering + PCA, 2D imaging heat map, average / subtract, range replacement, interactive A−k·B flattening |
-| **Multi-spectrum comparison** | **waterfall** (offset stacks, to see *which* peaks are there) + **multi-dataset overlay** (shared axes, **one colour per dataset**, exportable as PNG, to see *how similar* the shapes are) |
+| **Multi-spectrum comparison** | **waterfall** (offset stacks, to see *which* peaks are there) + **multi-dataset overlay** (shared axes, **one colour per dataset**, x axis automatically the **intersection** of all ranges, peak values can be hidden, exportable as PNG) |
 | **Batch & reports** | whole-folder batch conversion with a summary table, self-contained HTML report (images embedded, printable to PDF) |
 
 ### Quick start

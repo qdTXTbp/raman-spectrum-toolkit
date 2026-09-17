@@ -142,7 +142,90 @@ def main():
     check("手动峰：打开虚线后标注色像素明显增多", m_on > m_off + 80,
           "off=%d on=%d 差=%+d" % (m_off, m_on, m_on - m_off))
 
-    for f in (dst, off, on, m_off_p, m_on_p):
+    # ---------- 4) 叠加图横坐标 = 各条波数范围的交集 ----------
+    lo, hi = T.overlay_range(series)
+    want_lo = max(min(s[1]) for s in series)
+    want_hi = min(max(s[1]) for s in series)
+    check("overlay_range 取交集", (lo, hi) == (want_lo, want_hi),
+          "得 %.1f~%.1f，期望 %.1f~%.1f" % (lo, hi, want_lo, want_hi))
+
+    caps = {}
+    _orig_png = T.render_png
+
+    def _capture(_path, _series, _title, _xlabel, _ylabel, plot=None,
+                 width=None, height=None):
+        caps["plot"] = dict(plot or {})
+
+    def _render_overlay(extra_plot=None):
+        caps.clear()
+        T.render_png = _capture
+        try:
+            T.render_overlay("_unused_.png", series, "t", "x", "y", extra_plot or {})
+        finally:
+            T.render_png = _orig_png
+        return caps.get("plot", {})
+
+    got = _render_overlay()
+    check("叠加图自动把横坐标设成交集",
+          got.get("x_min") == lo and got.get("x_max") == hi,
+          "%s ~ %s" % (got.get("x_min"), got.get("x_max")))
+
+    got = _render_overlay({"x_min": 300.0, "x_max": 900.0})
+    check("高级设置里手填的范围优先于交集",
+          got.get("x_min") == 300.0 and got.get("x_max") == 900.0,
+          "%s ~ %s" % (got.get("x_min"), got.get("x_max")))
+
+    r_lo, r_hi = T.overlay_range([("a", [100.0, 200.0], [1.0, 2.0]),
+                                  ("b", [500.0, 600.0], [1.0, 2.0])])
+    check("各条完全不相交时退回并集（不画空白图）",
+          (r_lo, r_hi) == (100.0, 600.0), "%s ~ %s" % (r_lo, r_hi))
+
+    # ---------- 5) 隐藏峰位数值 ----------
+    c0 = count_colour(off, AUTO)                       # 完全不标注
+    lbl = os.path.join(OUT, "_ov_lab_on.png")
+    nolbl = os.path.join(OUT, "_ov_lab_off.png")
+    pl = dict(T._PLOT_DEFAULT)
+    pl["annotate_peaks"] = True
+    pl["peak_labels"] = True
+    T.render_png(lbl, one, "lab on", T._DEFAULT_X_HEADER, "I", pl)
+    pn2 = dict(pl)
+    pn2["peak_labels"] = False
+    T.render_png(nolbl, one, "lab off", T._DEFAULT_X_HEADER, "I", pn2)
+    c_lab, c_nolab = count_colour(lbl, AUTO), count_colour(nolbl, AUTO)
+    check("关掉峰位数值后画的像素变少", c_nolab < c_lab,
+          "有数值=%d 无数值=%d" % (c_lab, c_nolab))
+    check("关掉峰位数值后虚线与标记仍在", c_nolab > c0 + 300,
+          "无数值=%d 完全不标注=%d" % (c_nolab, c0))
+
+    # ---------- 6) 删除自动峰（hidden_peaks）----------
+    base2 = dict(T._PLOT_DEFAULT)
+    base2["annotate_peaks"] = True
+    sig = T._process_signal(one[0][2], base2, one[0][1])
+    all_pk = T.analyze_peaks(one[0][1], sig, base2, processed=True)
+    check("先得有自动峰可删", len(all_pk) >= 2, "共 %d 个" % len(all_pk))
+    victim = max(all_pk, key=lambda q: q["prominence"])
+    keep = [q for q in all_pk if abs(q["x"] - victim["x"]) > 1e-9]
+    ph = dict(base2)
+    ph["hidden_peaks"] = [victim["x"]]
+    after = T.analyze_peaks(one[0][1], sig, ph, processed=True)
+    check("被删的自动峰不再出现在峰表里",
+          len(after) == len(all_pk) - 1
+          and all(abs(q["x"] - victim["x"]) > 1e-9 for q in after),
+          "删前 %d 个 → 删后 %d 个（目标 %.2f）"
+          % (len(all_pk), len(after), victim["x"]))
+    check("其余自动峰一个不少",
+          sorted(round(q["x"], 6) for q in after)
+          == sorted(round(q["x"], 6) for q in keep), str(len(keep)))
+
+    h_on = os.path.join(OUT, "_ov_hide_on.png")
+    h_off = os.path.join(OUT, "_ov_hide_off.png")
+    T.render_png(h_off, one, "hide off", T._DEFAULT_X_HEADER, "I", base2)
+    T.render_png(h_on, one, "hide on", T._DEFAULT_X_HEADER, "I", ph)
+    d_off, d_on = count_colour(h_off, AUTO), count_colour(h_on, AUTO)
+    check("删掉自动峰后图上它的标注色像素减少", d_on < d_off,
+          "删前=%d 删后=%d" % (d_off, d_on))
+
+    for f in (dst, off, on, m_off_p, m_on_p, lbl, nolbl, h_on, h_off):
         try:
             os.remove(f)
         except OSError:

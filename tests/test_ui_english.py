@@ -282,6 +282,65 @@ def fake_mainloop(self):
             w.destroy()
     app.update()
 
+    # 右键删除自动峰 → 恢复自动峰（界面记账是否正确）
+    try:
+        app.listbox.selection_clear(0, "end")
+        app.listbox.selection_set(0)
+        app.update()
+        app.preview_selected()
+        app.update()
+        v = app._view
+        key = app._peak_key(app.files[0])
+        xs = app._view_series[0][1]
+        ys = app._view_series[0][2]
+        before_pk = T.analyze_peaks(xs, ys, app.current_plot_options(), processed=True)
+
+        class _E(object):
+            pass
+
+        def _at(data_x):
+            ev = _E()
+            ev.x = int(v["ml"] + (data_x - v["xmin"]) / (v["xmax"] - v["xmin"]) * v["pw"])
+            ev.y = int(v["mt"] + v["ph"] * 0.3)
+            return ev
+
+        auto = [q for q in before_pk if not q.get("manual")]
+        hit = max(auto, key=lambda q: q["prominence"])
+        app.hidden_peaks.pop(key, None)
+        app.remove_annotated_peak(_at(hit["x"]))
+        app.update()
+        hidden = list(app.hidden_peaks.get(key, []))
+        check("右键删掉一个自动峰", len(hidden) == 1, str(hidden))
+        after_pk = T.analyze_peaks(xs, app._view_series[0][2],
+                                   app.current_plot_options(), processed=True)
+        check("删掉的峰从峰表消失", len(after_pk) == len(before_pk) - 1,
+              "%d -> %d" % (len(before_pk), len(after_pk)))
+
+        # 空白处右键不能误删
+        span = v["xmax"] - v["xmin"]
+        far_x = None
+        for frac in (0.02, 0.05, 0.95, 0.98):
+            cand = v["xmin"] + span * frac
+            if all(abs(cand - q["x"]) > span / 20.0 for q in after_pk):
+                far_x = cand
+                break
+        if far_x is not None:
+            app.remove_annotated_peak(_at(far_x))
+            app.update()
+            check("空白处右键不会误删",
+                  len(app.hidden_peaks.get(key, [])) == 1,
+                  str(app.hidden_peaks.get(key, [])))
+
+        app.restore_hidden_peaks()
+        app.update()
+        check("恢复自动峰后名单清空", not app.hidden_peaks.get(key), "")
+        restored = T.analyze_peaks(xs, app._view_series[0][2],
+                                   app.current_plot_options(), processed=True)
+        check("恢复后峰表还原", len(restored) == len(before_pk),
+              "%d / %d" % (len(restored), len(before_pk)))
+    except Exception as exc:
+        check("右键删除 / 恢复自动峰", False, repr(exc)[:90])
+
     # 关于框走 messagebox，单独抓文本检查
     cap = {}
     _keep_show = mb.showinfo
