@@ -154,7 +154,7 @@ def main():
     _orig_png = T.render_png
 
     def _capture(_path, _series, _title, _xlabel, _ylabel, plot=None,
-                 width=None, height=None):
+                 width=None, height=None, return_geometry=False):
         caps["plot"] = dict(plot or {})
 
     def _render_overlay(extra_plot=None):
@@ -327,8 +327,71 @@ def main():
           "合并 %d 列 / 不合并 %d 列" % (c_on, c_off))
     check("不合并时每个峰各标一条", c_off > c_on, "%d vs %d" % (c_off, c_on))
 
+    # ---------- 9) 手动清单标注（交互式预览「确认」后交给渲染器的就是它）----------
+    mko = {"annotate_peaks": True, "peak_merge_tol": 20.0, "stack_offset": 1.0}
+
+    def _ov_mark(path, marks):
+        T.render_overlay(path, syn, "mark", T._DEFAULT_X_HEADER, "norm", dict(mko),
+                         common_range=False, merge_peaks=True, marks=marks)
+
+    # 不给清单（None）= 自动合并，和默认行为一致
+    auto_p = os.path.join(OUT, "_ov_mark_auto.png")
+    _ov_mark(auto_p, None)
+    check("marks=None 时与自动合并的结果一致",
+          _dash_columns(auto_p, AUTO) == _dash_columns(mg, AUTO),
+          "auto 列 %d / 默认 %d" % (len(_dash_columns(auto_p, AUTO)),
+                                    len(_dash_columns(mg, AUTO))))
+
+    # 清单里只留一个手动峰 -> 只画一条虚线（手动色），且不再有自动峰标注
+    mk1 = os.path.join(OUT, "_ov_mark_one.png")
+    _ov_mark(mk1, [{"x": 700.0, "manual": True}])
+    c1 = _dash_columns(mk1, MANUAL)
+    check("清单只剩一个峰位时只标一处（手动色）",
+          bool(c1) and max(c1) - min(c1) < 60,
+          "列 %s~%s" % ((min(c1), max(c1)) if c1 else (None, None)))
+    check("清单以外的自动峰不再标注", not _dash_columns(mk1, AUTO),
+          "自动色列 %d" % len(_dash_columns(mk1, AUTO)))
+
+    # 清单里两个手动峰 -> 两处、彼此分开
+    mk2 = os.path.join(OUT, "_ov_mark_two.png")
+    _ov_mark(mk2, [{"x": 700.0, "manual": True}, {"x": 1000.0, "manual": True}])
+    c2 = _dash_columns(mk2, MANUAL)
+    check("清单里两个峰位画两条分得很开的虚线",
+          bool(c2) and max(c2) - min(c2) > 200,
+          "列 %s~%s" % ((min(c2), max(c2)) if c2 else (None, None)))
+
+    # 清单被清空 -> 图上不再有峰位标注
+    mk0 = os.path.join(OUT, "_ov_mark_zero.png")
+    _ov_mark(mk0, [])
+    check("峰位被全部删掉后图上不再有标注",
+          not _dash_columns(mk0, AUTO) and not _dash_columns(mk0, MANUAL),
+          "auto=%d manual=%d" % (len(_dash_columns(mk0, AUTO)),
+                                 len(_dash_columns(mk0, MANUAL))))
+
+    # ---------- 10) 预览用的绘图区几何 ----------
+    geo_p = os.path.join(OUT, "_ov_geom.png")
+    geo = T.render_overlay(geo_p, syn, "geo", T._DEFAULT_X_HEADER, "norm",
+                           dict(mko), common_range=False, return_geometry=True)
+    need = ("xmin", "xmax", "ml", "pw", "mt", "ph", "width", "height")
+    check("return_geometry 回报了完整的绘图区几何",
+          isinstance(geo, dict) and all(k in geo for k in need), str(sorted(geo or [])))
+    if isinstance(geo, dict) and all(k in geo for k in need):
+        check("几何里的绘图区落在图内",
+              0 < geo["ml"] and geo["ml"] + geo["pw"] <= geo["width"]
+              and 0 < geo["mt"] and geo["mt"] + geo["ph"] <= geo["height"],
+              "ml=%s pw=%s width=%s" % (geo["ml"], geo["pw"], geo["width"]))
+        check("几何里的波数范围是递增的",
+              geo["xmax"] > geo["xmin"],
+              "%.1f ~ %.1f" % (geo["xmin"], geo["xmax"]))
+        # 预览把鼠标 x 换算成波数的公式：xmin + (ix-ml)/pw*(xmax-xmin)
+        mid = geo["xmin"] + (geo["ml"] + geo["pw"] / 2.0 - geo["ml"]) / float(geo["pw"]) \
+            * (geo["xmax"] - geo["xmin"])
+        check("绘图区正中央对应波数范围的中点",
+              abs(mid - (geo["xmin"] + geo["xmax"]) / 2.0) < 1e-6,
+              "%.5f vs %.5f" % (mid, (geo["xmin"] + geo["xmax"]) / 2.0))
+
     for f in (dst, off, on, m_off_p, m_on_p, lbl, nolbl, h_on, h_off,
-              stk, mg, nm):
+              stk, mg, nm, auto_p, mk1, mk2, mk0, geo_p):
         try:
             os.remove(f)
         except OSError:

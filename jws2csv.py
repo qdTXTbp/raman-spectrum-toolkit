@@ -96,6 +96,7 @@ import re
 import shutil
 import struct
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -172,6 +173,7 @@ _PLOT_DEFAULT = {
     "stacked": False,
     "merge_peak_labels": False,
     "peak_merge_tol": None,
+    "peak_marks": None,
 }
 
 
@@ -1626,6 +1628,14 @@ def _png_dashed_v(draw, x, y_from, y_to, color, dash=7, gap=5, width=1):
         y = ye + gap
 
 
+def _merge_tol(p):
+    """峰位合并容差：peak_merge_tol 未设时沿用“最小峰间距”。"""
+    tol = p.get("peak_merge_tol")
+    if tol is None:
+        tol = abs(float(p["peak_min_dist"]))
+    return max(1e-9, abs(float(tol)))
+
+
 def peak_clusters(series, plot=None):
     """把多条谱的峰位并到一起，邻近的归为同一个峰。
 
@@ -1638,10 +1648,7 @@ def peak_clusters(series, plot=None):
     容差取 peak_merge_tol，未设时沿用“最小峰间距”。
     """
     p = _plot_opts(plot)
-    tol = p.get("peak_merge_tol")
-    if tol is None:
-        tol = abs(float(p["peak_min_dist"]))
-    tol = max(1e-9, abs(float(tol)))
+    tol = _merge_tol(p)
 
     found = []
     for k, item in enumerate(series):
@@ -1683,7 +1690,8 @@ def overlay_color(k):
     return "#%02x%02x%02x" % (int(r2 * 255), int(g2 * 255), int(b2 * 255))
 
 
-def render_png(path, series, title, xlabel, ylabel, plot=None, width=None, height=None):
+def render_png(path, series, title, xlabel, ylabel, plot=None, width=None, height=None,
+               return_geometry=False):
     if not _HAVE_PIL:
         raise JwsError(T("导出 PNG 需要 Pillow 组件（pip install pillow）"))
     series = [s for s in series if s[1] and s[2]]
@@ -1784,9 +1792,23 @@ def render_png(path, series, title, xlabel, ylabel, plot=None, width=None, heigh
         # 跨谱合并：同一个峰在每条谱上都标一遍会糊成一片，合并后只画一条虚线、
         # 只标一个平均波数；此时各条谱自己只保留峰位标记（圆点 / 方块）。
         merged = bool(p["merge_peak_labels"]) and len(series) > 1
+        marks = []
+        tol = 0.0
+        if merged:
+            tol = _merge_tol(p)
+            raw = p.get("peak_marks")
+            if raw is None:
+                marks = [{"x": c["x"], "manual": c["manual"]}
+                         for c in peak_clusters(series, p)]
+            else:
+                marks = [{"x": float(m["x"]), "manual": bool(m.get("manual"))}
+                         for m in raw]
         for _label, xs, ys, _color in series:
             for k, pk in enumerate(analyze_peaks(xs, ys, p, processed=True)):
                 if not inside(pk["x"], pk["y"]):
+                    continue
+                # 这一簇被用户删掉了，连峰位标记也一起收走，免得留下没有虚线的孤点
+                if merged and not any(abs(pk["x"] - m["x"]) <= tol for m in marks):
                     continue
                 gx = sx(pk["x"])
                 gy = sy(pk["y"])
@@ -1805,18 +1827,17 @@ def render_png(path, series, title, xlabel, ylabel, plot=None, width=None, heigh
                     _png_text(d, f_tick, (gx, ly), text, "mb", fill=mark_color)
 
         if merged:
-            clusters = peak_clusters(series, p)
-            for j, c in enumerate(clusters):
-                gx = sx(c["x"])
+            for j, mk in enumerate(marks):
+                gx = sx(mk["x"])
                 if gx < ml - 2 or gx > ml + pw + 2:
                     continue
-                mark_color = (20, 80, 170) if c["manual"] else (170, 30, 30)
+                mark_color = (20, 80, 170) if mk["manual"] else (170, 30, 30)
                 # 标签压在图上缘，靠错位台阶让靠近的峰标签不叠字
                 ty = mt + 6 + (j % 3) * 22
                 if p["peak_dash_line"]:
                     _png_dashed_v(d, gx, ty + 24, mt + ph, mark_color)
                 if p["peak_labels"]:
-                    _png_text(d, f_tick, (gx, ty), "%g" % round(c["x"], 1),
+                    _png_text(d, f_tick, (gx, ty), "%g" % round(mk["x"], 1),
                               "mt", fill=mark_color)
 
     if title and p["show_title"]:
@@ -1853,6 +1874,11 @@ def render_png(path, series, title, xlabel, ylabel, plot=None, width=None, heigh
                 _png_text(d, f_tick, (left + 44, yy), text, "la", fill=(40, 40, 40))
 
     img.save(path, "PNG")
+    if return_geometry:
+        # 把绘图区的实际位置回报给调用方，交互式预览要靠它把鼠标坐标换算成波数
+        return {"xmin": plot_xmin, "xmax": plot_xmax, "ml": ml, "pw": pw,
+                "mt": mt, "ph": ph, "width": width, "height": height}
+    return None
 
 
 def render_pair_report(path, target_name, target_xy, results, plot=None, tol=5.0,
@@ -2340,7 +2366,7 @@ def render_waterfall(path, series, title="", xlabel="", ylabel="", plot=None, wi
 
 def render_overlay(path, series, title="", xlabel="", ylabel="", plot=None,
                    width=None, height=None, normalize=True, common_range=True,
-                   merge_peaks=True):
+                   merge_peaks=True, marks=None, return_geometry=False):
     """多数据图叠加（堆叠排布）：每个数据集一种颜色，各条上下错开、谱线彼此分开。
 
     参照 stacked spectra 的画法：各条先归一化到最大值 = 1，再按“谱线偏移”
@@ -2350,8 +2376,12 @@ def render_overlay(path, series, title="", xlabel="", ylabel="", plot=None,
     只标一个平均波数（merge_peaks=False 则退回逐峰标注）。
     各条谱自己的峰位标记（圆点 / 方块）仍然保留，方便看是哪几条谱有这个峰。
 
+    marks 指定时按这份清单标注（[{"x": 波数, "manual": 是否手动}]），
+    用于交互式预览里用户手动增减峰位；None = 自动合并检测。
+
     common_range=True 时，横坐标取所有数据图波数范围的**交集**：
     只比较大家都有数据的波段，避免某条谱短一截时右边空出一段白。
+    return_geometry=True 时返回绘图区几何，供交互式预览把鼠标坐标换算成波数。
     """
     data = [(lab, xs, ys) for lab, xs, ys in series if len(xs) > 1 and len(ys) > 1]
     if not data:
@@ -2362,6 +2392,8 @@ def render_overlay(path, series, title="", xlabel="", ylabel="", plot=None,
     local["stacked"] = True
     local.setdefault("stack_offset", 1.0)
     local["merge_peak_labels"] = bool(merge_peaks) and len(data) > 1
+    if marks is not None:
+        local["peak_marks"] = list(marks)
     if common_range:
         lo, hi = overlay_range(data)
         if lo is not None and hi is not None and hi > lo:
@@ -2371,7 +2403,8 @@ def render_overlay(path, series, title="", xlabel="", ylabel="", plot=None,
             if local.get("x_max") is None:
                 local["x_max"] = hi
     colored = [(lab, xs, ys, overlay_color(k)) for k, (lab, xs, ys) in enumerate(data)]
-    render_png(path, colored, title, xlabel, ylabel, local, width, height)
+    return render_png(path, colored, title, xlabel, ylabel, local, width, height,
+                      return_geometry=return_geometry)
 
 
 def overlay_range(series):
@@ -9281,108 +9314,243 @@ def _run_gui():
             self._show_image(dst, T("瀑布图（%d 条）") % len(specs))
 
         def tool_overlay(self):
+            """多数据图叠加：先开交互式预览，用户可手动增减标注峰位，确认后再导出。"""
             specs = self._selected_spectra()
             if len(specs) < 2:
-                messagebox.showinfo("提示", "多数据图叠加需要选中至少 2 条光谱。")
+                messagebox.showinfo(T("提示"), T("多数据图叠加需要选中至少 2 条光谱。"))
+                return
+            try:
+                from PIL import Image as _I
+                from PIL import ImageTk
+            except Exception:
+                messagebox.showerror(T("缺少组件"), T("预览需要 Pillow（pip install pillow）。"))
                 return
             n = len(specs)
-            win = tk.Toplevel(self)
-            win.title("多数据图叠加（堆叠排布）")
-            win.transient(self)
-            win.resizable(False, False)
             adv = self.adv_values
-            ttk.Label(win, text="把选中的 %d 条光谱上下错开排列，每条一种颜色。" % n,
-                      font=("Microsoft YaHei UI", 10, "bold")).grid(
-                row=0, column=0, columnspan=3, sticky="w", padx=12, pady=(12, 4))
-            nvar = tk.BooleanVar(value=True)
-            ttk.Checkbutton(win, text="各条归一化到最大值 = 1（便于比较谱型）",
-                            variable=nvar).grid(row=1, column=0, columnspan=3,
-                                                sticky="w", padx=12, pady=3)
-            off_var = tk.StringVar(value=str(adv.get("stack_offset", 1.0)))
-            ttk.Label(win, text="谱线偏移：").grid(row=2, column=0, sticky="w", padx=(12, 2), pady=3)
-            ttk.Entry(win, textvariable=off_var, width=7).grid(row=2, column=1, sticky="w", pady=3)
-            ttk.Label(win, text="1.0 = 相邻谱线刚好不压线，越大越分开",
-                      foreground="#888").grid(row=2, column=2, sticky="w", padx=6)
-            ttk.Label(win, text="峰位合并容差(cm-1)：").grid(
-                row=3, column=0, sticky="w", padx=(12, 2), pady=3)
-            tol_var = tk.StringVar(value="")
-            ttk.Entry(win, textvariable=tol_var, width=7).grid(row=3, column=1, sticky="w", pady=3)
-            ttk.Label(win, text="留空 = 用“最小峰间距”；此距离内的峰算同一个",
-                      foreground="#888").grid(row=3, column=2, sticky="w", padx=6)
-            avar = tk.BooleanVar(value=bool(self.annotate_peaks.get()))
-            ttk.Checkbutton(win, text="标注峰位", variable=avar).grid(
-                row=4, column=0, columnspan=3, sticky="w", padx=12, pady=3)
-            mvar = tk.BooleanVar(value=True)
-            ttk.Checkbutton(win, text="峰位跨谱合并：邻近的峰只画一条虚线、只标一个平均值",
-                            variable=mvar).grid(row=5, column=0, columnspan=3,
-                                                sticky="w", padx=12, pady=3)
-            lvar = tk.BooleanVar(value=bool(self.peak_labels.get()))
-            ttk.Checkbutton(win, text="显示峰位数值（取消勾选只留虚线与标记）",
-                            variable=lvar).grid(row=6, column=0, columnspan=3,
-                                                sticky="w", padx=12, pady=3)
-            tvar = tk.BooleanVar(value=bool(self.show_title.get()))
-            ttk.Checkbutton(win, text="标题", variable=tvar).grid(
-                row=7, column=0, columnspan=3, sticky="w", padx=12, pady=3)
-            lo, hi = overlay_range(specs)
-            rng = ""
-            if lo is not None and hi is not None:
-                rng = "（%.1f ~ %.1f cm-1）" % (lo, hi)
-            ttk.Label(win, text="横坐标取各条谱波数范围的交集%s" % rng,
-                      foreground="#777").grid(row=8, column=0, columnspan=3,
-                                              sticky="w", padx=12, pady=(2, 0))
-            row_n = 9
-            if n > 12:
-                ttk.Label(win, text="曲线超过 12 条，图例只列出前 12 条。",
-                          foreground="#8a6d1a").grid(
-                    row=row_n, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 0))
-                row_n += 1
-            status = tk.StringVar(value="")
-            ttk.Label(win, textvariable=status, foreground="#1a4a8a").grid(
-                row=row_n, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 8))
-            row_n += 1
+            title_cn = "多数据图叠加（%d 条）" % n
 
-            def run():
+            win = tk.Toplevel(self)
+            win.title(T("多数据图叠加（堆叠排布 · 预览）"))
+            win.transient(self)
+            adv["stack_offset"] = float(adv.get("stack_offset", 1.0) or 1.0)
+
+            # ---- 参数行 ----
+            p1 = ttk.Frame(win)
+            p1.pack(fill="x", padx=12, pady=(10, 2))
+            nvar = tk.BooleanVar(value=True)
+            ttk.Checkbutton(p1, text=T("各条归一化到最大值 = 1"),
+                            variable=nvar).pack(side="left")
+            ttk.Label(p1, text=T("谱线偏移：")).pack(side="left", padx=(10, 0))
+            off_var = tk.StringVar(value=str(adv.get("stack_offset", 1.0)))
+            ttk.Entry(p1, textvariable=off_var, width=6).pack(side="left")
+            ttk.Label(p1, text=T("峰位合并容差(cm-1)：")).pack(side="left", padx=(10, 0))
+            tol_var = tk.StringVar(value="")
+            ttk.Entry(p1, textvariable=tol_var, width=6).pack(side="left")
+            ttk.Label(p1, text=T("(留空 = 最小峰间距)"),
+                      foreground="#888").pack(side="left", padx=4)
+            p2 = ttk.Frame(win)
+            p2.pack(fill="x", padx=12, pady=(0, 4))
+            avar = tk.BooleanVar(value=bool(self.annotate_peaks.get()))
+            ttk.Checkbutton(p2, text=T("标注峰位"), variable=avar).pack(side="left")
+            mvar = tk.BooleanVar(value=True)
+            ttk.Checkbutton(p2, text=T("峰位跨谱合并（一峰一线一值）"), variable=mvar).pack(
+                side="left", padx=(10, 0))
+            lvar = tk.BooleanVar(value=bool(self.peak_labels.get()))
+            ttk.Checkbutton(p2, text=T("显示峰位数值"),
+                            variable=lvar).pack(side="left", padx=(10, 0))
+            tvar = tk.BooleanVar(value=bool(self.show_title.get()))
+            ttk.Checkbutton(p2, text=T("标题"), variable=tvar).pack(side="left", padx=(10, 0))
+            ttk.Button(p2, text=T("刷新预览"),
+                       command=lambda: refresh()).pack(side="left", padx=12)
+
+            # ---- 画布 ----
+            sh = win.winfo_screenheight()
+            max_h = max(300, min(600, sh - 270))
+            cw = tk.Canvas(win, background="#f2f2f2", highlightthickness=1,
+                           highlightbackground="#c9c9c9")
+            cw.pack(padx=12, pady=(2, 4))
+
+            lo, hi = overlay_range(specs)
+            rng = "（%.1f ~ %.1f cm-1）" % (lo, hi) if lo is not None else ""
+            info = tk.StringVar(value=T("横坐标取各条谱波数范围的交集%s") % rng)
+            ttk.Label(win, textvariable=info, foreground="#777").pack(anchor="w", padx=12)
+            tip = tk.StringVar(value="")
+            ttk.Label(win, textvariable=tip, foreground="#1a4a8a").pack(anchor="w", padx=12)
+
+            row = ttk.Frame(win)
+            row.pack(fill="x", padx=12, pady=(4, 10))
+            ttk.Button(row, text=T("导出 PNG"), command=lambda: do_export()).pack(side="right")
+            ttk.Button(row, text=T("重新检测"), command=lambda: reset_marks()).pack(
+                side="right", padx=6)
+            ttk.Button(row, text=T("关闭"), command=win.destroy).pack(side="right")
+
+            # ---- 状态 ----
+            state = {"marks": None, "geom": None, "scale": 1.0, "photo": None,
+                     "auto": []}
+            tmp_png = os.path.join(tempfile.gettempdir(), "_raman_overlay_preview.png")
+
+            def plot_opts():
+                op = self.plot_options()
+                op["annotate_peaks"] = bool(avar.get())
+                op["peak_labels"] = bool(lvar.get())
+                op["show_title"] = bool(tvar.get())
+                op["stack_offset"] = _offset()
+                op["peak_merge_tol"] = _tol()
+                return op
+
+            def _offset():
                 try:
-                    off = float(str(off_var.get()).strip() or 1.0)
+                    v = float(str(off_var.get()).strip() or 1.0)
                 except ValueError:
-                    status.set(T("谱线偏移必须是数字。"))
+                    return float(adv.get("stack_offset", 1.0) or 1.0)
+                return max(0.2, min(v, 3.0))
+
+            def _tol():
+                txt = str(tol_var.get()).strip()
+                if not txt:
+                    return None
+                try:
+                    return max(0.001, float(txt))
+                except ValueError:
+                    return None
+
+            def refresh(note=""):
+                """重新渲染预览。回到没手动改过时，同时记下自动检测的峰位。"""
+                op = plot_opts()
+                if state["marks"] is None or not mvar.get():
+                    state["auto"] = [{"x": c["x"], "manual": c["manual"]}
+                                     for c in peak_clusters(specs, op)]
+                ylab = T("归一化强度") if nvar.get() else T("强度")
+                try:
+                    geom = render_overlay(tmp_png, specs, T(title_cn),
+                                          _DEFAULT_X_HEADER, ylab, op,
+                                          normalize=bool(nvar.get()),
+                                          merge_peaks=bool(mvar.get()),
+                                          marks=state["marks"],
+                                          return_geometry=True)
+                except Exception as exc:
+                    tip.set(T("生成失败：%s") % exc)
                     return
-                off = max(0.2, min(off, 3.0))
-                tol_txt = str(tol_var.get()).strip()
-                tol = None
-                if tol_txt:
-                    try:
-                        tol = max(0.001, float(tol_txt))
-                    except ValueError:
-                        status.set(T("峰位合并容差必须是数字。"))
+                state["geom"] = geom
+                img = _I.open(tmp_png)
+                scale = min(1.0, 1120.0 / img.width, float(max_h) / img.height)
+                if scale < 1.0:
+                    resample = _I.LANCZOS if hasattr(_I, "LANCZOS") else _I.BILINEAR
+                    img = img.resize((max(1, int(img.width * scale)),
+                                      max(1, int(img.height * scale))), resample)
+                state["scale"] = scale
+                state["photo"] = ImageTk.PhotoImage(img)
+                cw.configure(width=img.width, height=img.height)
+                cw.delete("all")
+                cw.create_image(0, 0, anchor="nw", image=state["photo"])
+                show_mark_count(note)
+
+            def marks_now():
+                if not mvar.get():
+                    return []
+                if state["marks"] is None:
+                    return list(state["auto"])
+                return state["marks"]
+
+            def show_mark_count(note=""):
+                cnt = len(marks_now())
+                tip.set(T("当前标注 %d 个峰位。") % cnt
+                        + ("　" + T(note) if note else "")
+                        + ("　" + T("左键点图＝加一个峰位，右键＝删掉最近的一条")
+                           if mvar.get() else "　" + T("未开启跨谱合并，不能手动增减")))
+
+            def _to_data(event):
+                """画布坐标 → 波数。落在绘图区外返回 None。"""
+                g = state["geom"]
+                if not g:
+                    return None
+                ix = event.x / state["scale"]
+                iy = event.y / state["scale"]
+                if not (g["ml"] - 2 <= ix <= g["ml"] + g["pw"] + 2):
+                    return None
+                if not (g["mt"] - 2 <= iy <= g["mt"] + g["ph"] + 2):
+                    return None
+                if g["xmax"] <= g["xmin"]:
+                    return None
+                return g["xmin"] + (ix - g["ml"]) / float(g["pw"]) * (g["xmax"] - g["xmin"])
+
+            def on_left(event):
+                if not mvar.get():
+                    tip.set(T("请先勾选“峰位跨谱合并”，再手动增减峰位。"))
+                    return
+                x = _to_data(event)
+                if x is None:
+                    return
+                if state["marks"] is None:
+                    state["marks"] = list(state["auto"])
+                tol = _merge_tol(plot_opts())
+                for m in state["marks"]:
+                    if abs(m["x"] - x) <= tol:
+                        tip.set(T("附近已有标注（%.1f），没有重复添加。") % m["x"])
                         return
+                state["marks"].append({"x": x, "manual": True})
+                state["marks"].sort(key=lambda m: m["x"])
+                refresh(T("已手动添加峰位 %.1f。") % x)
+
+            def on_right(event):
+                if not mvar.get():
+                    tip.set(T("请先勾选“峰位跨谱合并”，再手动增减峰位。"))
+                    return
+                x = _to_data(event)
+                if x is None:
+                    return
+                marks = marks_now()
+                if not marks:
+                    tip.set(T("当前没有可删除的标注。"))
+                    return
+                g = state["geom"]
+                # 命中范围按屏幕 20 px 折算成波数，点得准一点
+                lim = (20.0 / max(state["scale"], 1e-6)) / float(g["pw"]) * (
+                    g["xmax"] - g["xmin"])
+                near = min(marks, key=lambda m: abs(m["x"] - x))
+                if abs(near["x"] - x) > lim:
+                    tip.set(T("附近没有标注峰位，请点在虚线上再右键。"))
+                    return
+                if state["marks"] is None:
+                    state["marks"] = list(state["auto"])
+                state["marks"] = [m for m in state["marks"]
+                                  if abs(m["x"] - near["x"]) > 1e-9]
+                refresh(T("已删除峰位标注 %.1f。") % near["x"])
+
+            def reset_marks():
+                state["marks"] = None
+                refresh(T("已恢复为自动检测的峰位。"))
+
+            def do_export():
                 src = self.files[self.listbox.curselection()[0]]
                 out = self._tool_out_dir(src)
                 dst = os.path.join(out, "叠加图_%d条.png" % n)
-                plot = self.plot_options()
-                plot["annotate_peaks"] = bool(avar.get())
-                plot["peak_labels"] = bool(lvar.get())
-                plot["show_title"] = bool(tvar.get())
-                plot["stack_offset"] = off
-                plot["peak_merge_tol"] = tol
+                op = plot_opts()
                 ylab = T("归一化强度") if nvar.get() else T("强度")
                 try:
-                    render_overlay(dst, specs, T("多数据图叠加（%d 条）") % n,
-                                   _DEFAULT_X_HEADER, ylab, plot,
+                    render_overlay(dst, specs, T(title_cn), _DEFAULT_X_HEADER, ylab, op,
                                    normalize=bool(nvar.get()),
-                                   merge_peaks=bool(mvar.get()))
+                                   merge_peaks=bool(mvar.get()),
+                                   marks=state["marks"] if mvar.get() else None)
                 except Exception as exc:
-                    status.set(T("生成失败：%s") % exc)
+                    tip.set(T("生成失败：%s") % exc)
                     return
-                # 把偏移与容差记回高级设置，下次打开还是这套参数
-                adv["stack_offset"] = off
-                self._log(T("叠加图：%s") % os.path.basename(dst))
-                self._show_image(dst, T("多数据图叠加（%d 条）") % n)
+                adv["stack_offset"] = op["stack_offset"]
+                self._log(T("叠加图：%s（标注 %d 个峰位）")
+                          % (os.path.basename(dst), len(marks_now())))
+                self._show_image(dst, T(title_cn))
 
-            row = ttk.Frame(win)
-            row.grid(row=row_n, column=0, columnspan=3, sticky="e", padx=12, pady=(0, 12))
-            ttk.Button(row, text="生成并导出", command=run).pack(side="right")
-            ttk.Button(row, text="关闭", command=win.destroy).pack(side="right", padx=6)
+            cw.bind("<Button-1>", on_left)
+            cw.bind("<Button-3>", on_right)
+            # 勾选框即时重绘；两个输入框按回车或点【刷新预览】才重绘，
+            # 免得每敲一个字符就重画一次
+            for v in (nvar, mvar, lvar, tvar):
+                v.trace_add("write", lambda *a: refresh())
+            for e in p1.winfo_children():
+                if e.winfo_class() == "TEntry":
+                    e.bind("<Return>", lambda ev: refresh())
+            win.bind("<Escape>", lambda e: win.destroy())
+            refresh()
 
         def tool_replace(self):
             specs = self._selected_spectra()
@@ -9774,7 +9942,7 @@ def _run_gui():
     app.mainloop()
 
 
-_MANUAL_VERSION = "2.1"
+_MANUAL_VERSION = "2.2"
 _MANUAL_TITLE = "拉曼光谱工具 · 使用说明书"
 _MANUAL_MARKER = "（说明书版本：%s）" % _MANUAL_VERSION
 _MANUAL_MARKER_EN = "(guide version: %s)" % _MANUAL_VERSION
@@ -10207,9 +10375,28 @@ ERR 叠加图 -> %s||ERR overlay -> %s
 堆叠偏移（瀑布图 / 叠加图）：||Stack offset (waterfall / overlay):
 0.2 ~ 2.0，1.0 = 谱线刚好不压线||0.2 ~ 2.0; 1.0 = curves just touch
 曲线超过 12 条，图例只列出前 12 条。||More than 12 curves: the legend lists only the first 12.
-生成并导出||Render and export
 生成失败：%s||Render failed: %s
 峰位虚线引到横坐标轴（自动峰 + 手动峰）||Draw a dashed line from each peak down to the x axis (auto + manual peaks)
+多数据图叠加（堆叠排布 · 预览）||Multi-dataset overlay (stacked · preview)
+各条归一化到最大值 = 1||Normalize each curve to max = 1
+峰位跨谱合并（一峰一线一值）||Merge peaks across spectra (one peak, one line, one value)
+刷新预览||Refresh preview
+重新检测||Re-detect
+导出 PNG||Export PNG
+自动检测||Auto-detected
+已手动添加峰位 %.1f。||Manually added peak at %.1f.
+附近已有标注（%.1f），没有重复添加。||There is already a mark at %.1f; nothing else added.
+请先勾选“峰位跨谱合并”，再手动增减峰位。||Tick "Merge peaks across spectra" before adding or removing peaks.
+当前没有可删除的标注。||There is no mark to remove.
+附近没有标注峰位，请点在虚线上再右键。||No mark nearby; right-click right on a dashed line.
+已删除峰位标注 %.1f。||Removed the peak mark at %.1f.
+已恢复为自动检测的峰位。||Restored the auto-detected peaks.
+当前标注 %d 个峰位。||Currently %d peak(s) marked.
+左键点图＝加一个峰位，右键＝删掉最近的一条||Left-click the plot = add a peak; right-click = remove the nearest one
+未开启跨谱合并，不能手动增减||Merging is off, so peaks cannot be added or removed by hand
+叠加图：%s（标注 %d 个峰位）||Overlay: %s (%d peaks marked)
+预览需要 Pillow（pip install pillow）。||The preview needs Pillow (pip install pillow).
+(留空 = 最小峰间距)||(blank = minimum peak separation)
 特征索引：%s -> %d 条||Feature index: %s -> %d entries
 相似度矩阵（%d×%d）→ %s||Similarity matrix (%dx%d) -> %s
 相减完成：A=%s  B=%s（%d 点）→ %s||Subtraction done: A=%s  B=%s (%d points) -> %s
@@ -11290,6 +11477,15 @@ _MANUAL_SECTIONS = [
       数字会糊成一片，关掉更清爽（同样受主界面【显示峰位数值】影响）。
     · 右侧图例标出每条曲线的来源文件名（最多列 12 条），图例带白底，
       压在谱线上也读得清。
+    · 打开后先出**预览窗口**：改参数、增减峰位都只重画预览，
+      不点【导出 PNG】就不会往结果目录写文件。
+      - 左键点图 = 在点击处加一个峰位（蓝色虚线 + 蓝色数值）；
+      - 右键点虚线 = 删掉离点击处最近的峰位（自动的和手动的都能删）；
+      - 【重新检测】= 丢掉全部手动改动，回到自动检测的峰位；
+      - 改完参数按回车或点【刷新预览】才重画，免得每敲一个字符就重绘。
+      手动增减要求勾选“峰位跨谱合并（一峰一线一值）”，
+      因为只有合并模式才是“一个峰一条线一个数值”。
+      命令行 --overlay 是批处理，没有预览窗口，直接按自动检测的峰位出图。
   导出为 叠加图_N条.png，存放在分析结果目录。
 
   与瀑布图的区别：瀑布图只把各条错开看“有哪些峰”；
@@ -11384,7 +11580,7 @@ _MANUAL_SECTIONS = [
   --png / --xlsx / --csv / --peaks / --fit / --jcamp
   某文件夹                      递归转换
   --waterfall 文件夹            瀑布图
-  --overlay 文件夹              多数据图叠加（每条一色）
+  --overlay 文件夹              多数据图叠加（每条一色，批处理不带预览）
   --out 输出目录                指定输出位置
 
 出图参数
@@ -12005,6 +12201,26 @@ Pairing (manual / automatic)
                                    curve (first 12 at most) and carries a white
                                    background so it stays readable on top of
                                    the curves
+                                 . the dialog opens as a PREVIEW first:
+                                   changing settings or editing peaks only
+                                   redraws the preview - nothing is written to
+                                   the results folder until you press
+                                   "Export PNG"
+                                     - left-click the plot = add a peak there
+                                       (blue dashed line + blue value)
+                                     - right-click a dashed line = remove the
+                                       nearest peak (auto-detected or manual)
+                                     - "Re-detect" = drop every manual edit and
+                                       go back to the auto-detected peaks
+                                     - press Enter or "Refresh preview" to
+                                       redraw after typing a parameter
+                                   Adding or removing peaks requires "Merge
+                                   peaks across spectra (one peak, one line,
+                                   one value)", because only merging gives one
+                                   line and one value per peak
+                                   The command line (--overlay) is batch mode
+                                   with no preview window: it draws the
+                                   auto-detected peaks straight away
                                Exported as 叠加图_N条.png into the results folder.
 
                                Difference from the waterfall: the waterfall just
@@ -12075,6 +12291,7 @@ Conversion
   jws2csv.py --skip-existing            never overwrite existing CSV
   jws2csv.py --waterfall folder         stacked waterfall chart
   jws2csv.py --overlay folder           overlaid chart, one colour per dataset
+                                        (batch mode, no preview)
 
 Processing (same names as the advanced settings)
   --despike --baseline iterative --order 5 --iters 20

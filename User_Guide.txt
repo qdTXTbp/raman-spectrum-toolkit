@@ -1,6 +1,6 @@
 ﻿Raman Spectrum Toolkit  User Guide
 (JASCO .jws conversion - Raman peak analysis - mineral identification)
-(guide version: 2.1)
+(guide version: 2.2)
 ============================================================
 
 In one sentence:
@@ -500,6 +500,26 @@ All in the [Analysis] menu.
                                    curve (first 12 at most) and carries a white
                                    background so it stays readable on top of
                                    the curves
+                                 . the dialog opens as a PREVIEW first:
+                                   changing settings or editing peaks only
+                                   redraws the preview - nothing is written to
+                                   the results folder until you press
+                                   "Export PNG"
+                                     - left-click the plot = add a peak there
+                                       (blue dashed line + blue value)
+                                     - right-click a dashed line = remove the
+                                       nearest peak (auto-detected or manual)
+                                     - "Re-detect" = drop every manual edit and
+                                       go back to the auto-detected peaks
+                                     - press Enter or "Refresh preview" to
+                                       redraw after typing a parameter
+                                   Adding or removing peaks requires "Merge
+                                   peaks across spectra (one peak, one line,
+                                   one value)", because only merging gives one
+                                   line and one value per peak
+                                   The command line (--overlay) is batch mode
+                                   with no preview window: it draws the
+                                   auto-detected peaks straight away
                                Exported as 叠加图_N条.png into the results folder.
 
                                Difference from the waterfall: the waterfall just
@@ -586,6 +606,7 @@ Conversion
   jws2csv.py --skip-existing            never overwrite existing CSV
   jws2csv.py --waterfall folder         stacked waterfall chart
   jws2csv.py --overlay folder           overlaid chart, one colour per dataset
+                                        (batch mode, no preview)
 
 Processing (same names as the advanced settings)
   --despike --baseline iterative --order 5 --iters 20
