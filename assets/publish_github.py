@@ -138,12 +138,15 @@ def main():
         raise SystemExit("令牌身份是 %s，与预期 %s 不一致" % (login, OWNER))
 
     # 1) 仓库已存在则沿用（本仓库是早先建好的，这里只做兜底）
+    #    细粒度令牌通常没有“创建仓库”权限，403 也当已存在处理，后面几步会真正报错
     st, r = call("POST", API + "/user/repos",
                  {"name": REPO, "description": DESC, "private": False,
                   "auto_init": False, "has_issues": True, "has_wiki": False},
-                 ok=(201, 422))
+                 ok=(201, 422, 403))
     if st == 201:
         print("· 仓库已创建：%s" % r.get("html_url"))
+    elif st == 403:
+        print("· 令牌无建仓权限，按“仓库已存在”继续")
 
     # 2) 空仓库必须先用 Contents API 打一个初始提交，否则 Git Data API 会 409
     st, commits = call("GET", "%s/repos/%s/%s/commits?per_page=1" % (API, OWNER, REPO),
@@ -191,9 +194,13 @@ def main():
              {"sha": commit["sha"], "force": True})
     print("· 已提交 %d 个文件，commit %s" % (len(blobs), commit["sha"][:8]))
 
-    # 4) topics
-    call("PUT", "%s/repos/%s/%s/topics" % (API, OWNER, REPO), {"names": TOPICS})
-    print("· topics 已设置：%d 个" % len(TOPICS))
+    # 4) topics（细粒度令牌可能没有该权限；不是必需步骤，403 只提示不中断）
+    st, _t = call("PUT", "%s/repos/%s/%s/topics" % (API, OWNER, REPO),
+                  {"names": TOPICS}, ok=(200, 201, 403))
+    if st == 403:
+        print("· 令牌无 topics 权限，跳过（仓库原有话题保持不变）")
+    else:
+        print("· topics 已设置：%d 个" % len(TOPICS))
 
     # 5) Release（已存在则沿用）
     st, rel = call("GET", "%s/repos/%s/%s/releases/tags/%s" % (API, OWNER, REPO, tag),
