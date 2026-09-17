@@ -5,6 +5,7 @@
 * 叠加图：每个数据集必须用不同颜色画出来（调色板颜色逐个命中）；
 * 峰位虚线：关掉再打开，标注色像素必须明显增多（自动峰和手动峰分别验）。
 """
+import math
 import os
 import sys
 
@@ -225,7 +226,109 @@ def main():
     check("删掉自动峰后图上它的标注色像素减少", d_on < d_off,
           "删前=%d 删后=%d" % (d_off, d_on))
 
-    for f in (dst, off, on, m_off_p, m_on_p, lbl, nolbl, h_on, h_off):
+    # ---------- 7) 堆叠排布（stacked spectra）----------
+    syn_x = [float(v) for v in range(300, 1601)]
+
+    def _spec(shift):
+        out = []
+        for x in syn_x:
+            v = 0.02
+            for c in (500.0, 700.0, 1000.0):
+                v += math.exp(-((x - (c + shift)) ** 2) / (2 * 8.0 ** 2))
+            out.append(v)
+        return out
+
+    syn = [("s%d" % i, list(syn_x), _spec(sh)) for i, sh in enumerate((-6.0, 0.0, 6.0))]
+
+    caps.clear()
+    T.render_png = _capture
+    try:
+        T.render_overlay("_unused_.png", syn, "t", "x", "y", {"stack_offset": 1.0})
+    finally:
+        T.render_png = _orig_png
+    got2 = caps.get("plot", {})
+    check("叠加图默认走堆叠排布", got2.get("stacked") is True, str(got2.get("stacked")))
+    check("叠加图默认做峰位跨谱合并",
+          got2.get("merge_peak_labels") is True, str(got2.get("merge_peak_labels")))
+    check("叠加图把偏移传给渲染器", got2.get("stack_offset") == 1.0,
+          str(got2.get("stack_offset")))
+
+    def _centroid(path, colour):
+        im2 = Image.open(path).convert("RGB")
+        p2 = im2.load()
+        tot = 0
+        n = 0
+        for y in range(im2.height):
+            for x in range(im2.width):
+                if p2[x, y] == colour:
+                    tot += y
+                    n += 1
+        return (tot / n) if n else None
+
+    stk = os.path.join(OUT, "_ov_stack.png")
+    T.render_overlay(stk, syn, "stack", T._DEFAULT_X_HEADER, "norm",
+                     {"annotate_peaks": False, "stack_offset": 1.0},
+                     common_range=False)
+    band = [_centroid(stk, tuple(int(T._PALETTE[i].lstrip("#")[k:k + 2], 16)
+                                 for k in (0, 2, 4))) for i in range(len(syn))]
+    check("堆叠后每条谱落在各自的竖直区间（谱线不压在一起）",
+          all(b is not None for b in band)
+          and all(abs(band[i + 1] - band[i]) > 50 for i in range(len(band) - 1)),
+          "各条重心 y = %s" % [None if b is None else round(b) for b in band])
+    check("堆叠是自上而下依次排开的",
+          all(band[i] > band[i + 1] for i in range(len(band) - 1)),
+          str([round(b) for b in band]))
+
+    # ---------- 8) 峰位跨谱合并 ----------
+    po2 = T._plot_opts({"peak_merge_tol": 20.0})
+    cl = T.peak_clusters(syn, po2)
+    check("三组互相靠近的峰各自合并成一个（9 个峰 -> 3 个）", len(cl) == 3,
+          "得 %d 簇：%s" % (len(cl), [round(c["x"], 1) for c in cl]))
+    check("合并后取的是平均波数",
+          all(abs(c["x"] - t) < 3.0 for c, t in zip(cl, (500.0, 700.0, 1000.0))),
+          str([round(c["x"], 2) for c in cl]))
+    check("每一簇都记录了参与的 3 条谱",
+          all(c["n"] == 3 and len(c["curves"]) == 3 for c in cl),
+          str([c["n"] for c in cl]))
+
+    # 容差调到比峰间距还小 -> 不再合并，9 个峰各自成簇
+    cl_fine = T.peak_clusters(syn, T._plot_opts({"peak_merge_tol": 1.0}))
+    check("容差调小后不再合并", len(cl_fine) == 9, "得 %d 簇" % len(cl_fine))
+    # 相邻峰相差 6，容差 20 时不会被“链式”串成一整段
+    check("不会把整段峰链式串成一簇", len(cl) == 3, "%d" % len(cl))
+
+    mg = os.path.join(OUT, "_ov_merge_on.png")
+    nm = os.path.join(OUT, "_ov_merge_off.png")
+    T.render_overlay(mg, syn, "merge", T._DEFAULT_X_HEADER, "norm",
+                     {"annotate_peaks": True, "peak_merge_tol": 20.0,
+                      "stack_offset": 1.0},
+                     common_range=False, merge_peaks=True)
+    T.render_overlay(nm, syn, "nomerge", T._DEFAULT_X_HEADER, "norm",
+                     {"annotate_peaks": True, "peak_merge_tol": 20.0,
+                      "stack_offset": 1.0},
+                     common_range=False, merge_peaks=False)
+
+    def _dash_columns(path, colour, tol=6):
+        """统计图片里有多少个不同的 x 列含标注色 —— 约等于标注的峰个数。"""
+        im2 = Image.open(path).convert("RGB")
+        p2 = im2.load()
+        cols = set()
+        for y in range(im2.height):
+            for x in range(im2.width):
+                r, g, b = p2[x, y]
+                if (abs(r - colour[0]) <= tol and abs(g - colour[1]) <= tol
+                        and abs(b - colour[2]) <= tol):
+                    cols.add(x)
+        return cols
+
+    c_on = len(_dash_columns(mg, AUTO))
+    c_off = len(_dash_columns(nm, AUTO))
+    check("合并后标注的峰明显变少（虚线列数下降）", c_on < c_off,
+          "合并 %d 列 / 不合并 %d 列" % (c_on, c_off))
+    check("不合并时每个峰各标一条", c_off > c_on, "%d vs %d" % (c_off, c_on))
+
+    for f in (dst, off, on, m_off_p, m_on_p, lbl, nolbl, h_on, h_off,
+              stk, mg, nm):
         try:
             os.remove(f)
         except OSError:
