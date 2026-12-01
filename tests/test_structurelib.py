@@ -505,6 +505,44 @@ if S._HAVE_PIL:
     check("等值面图已生成", os.path.isfile(_p2) and os.path.getsize(_p2) > 5000,
           os.path.getsize(_p2) if os.path.exists(_p2) else 0)
 
+print("=== 实测 XRD 比对 ===")
+_sim_q = S.powder_pattern(m_quartz, two_theta=(5, 60), fwhm=0.12)
+import random as _random
+_random.seed(5)
+_lines = ["# 2theta,intensity", ";; synthetic"]
+# 合成实测谱：已知零点 +0.15°、2% 噪声、5% 本底（真实实验的大致量级）。
+# 早先这里把信号砍到 8%，噪声占比反而超过信号，任何峰判别都失去意义。
+for _x, _y in zip(_sim_q["two_theta"], _sim_q["intensity"]):
+    _lines.append("%.4f,%.3f" % (_x + 0.15, 1.0 * _y + 5.0 + _random.gauss(0, 1.5)))
+_meas = S.read_powder_pattern("\n".join(_lines))
+check("读入实测谱并归一化到 100", abs(max(_meas["intensity"]) - 100.0) < 1e-6,
+      max(_meas["intensity"]))
+check("实测谱按 2θ 升序", all(_meas["two_theta"][i] <= _meas["two_theta"][i + 1]
+                          for i in range(len(_meas["two_theta"]) - 1)))
+_peaks = S.pick_powder_peaks(_meas["two_theta"], _meas["intensity"])
+check("找得到实测峰", len(_peaks) >= 5, len(_peaks))
+
+_res = S.match_powder(_sim_q, _meas)
+check("同物相：零点偏移 ≈ +0.15°", abs(_res["shift"] - 0.15) <= 0.05, _res["shift"])
+check("同物相：相关系数 ≥ 0.85", _res["r"] >= 0.85, _res["r"])
+check("同物相：峰位命中率 ≥ 0.85", _res["recall"] >= 0.85, _res["recall"])
+check("同物相：判定为可信匹配", _res["verdict"] == "good", _res["verdict"])
+check("平均 |Δ2θ| < 0.1°", _res["mean_delta"] is not None and _res["mean_delta"] < 0.1,
+      _res["mean_delta"])
+
+_sim_z = S.powder_pattern(m_zircon, two_theta=(5, 60), fwhm=0.12)
+_res_bad = S.match_powder(_sim_z, _meas)
+check("错物相（锆石 vs 石英实测）判定不是可信",
+      _res_bad["verdict"] != "good", _res_bad["verdict"])
+check("错物相的峰位命中率明显更低", _res_bad["recall"] < _res["recall"],
+      "%.2f vs %.2f" % (_res_bad["recall"], _res["recall"]))
+
+if S._HAVE_PIL:
+    _mp = os.path.join(tempfile.mkdtemp(prefix="rst_xrdm_"), "match.png")
+    S.render_xrd_match(_mp, _meas, _sim_q, _res, title="比对")
+    check("比对图已生成", os.path.isfile(_mp) and os.path.getsize(_mp) > 8000,
+          os.path.getsize(_mp) if os.path.exists(_mp) else 0)
+
 print("=== 文档 ===")
 import jws2csv as J   # noqa: E402  （只为了核对说明书章节）
 

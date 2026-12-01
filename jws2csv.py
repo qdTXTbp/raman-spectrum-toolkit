@@ -6841,6 +6841,8 @@ def _cli(args):
     xrd_png_arg = None
     xrd_range_arg = None
     xrd_wl_arg = None
+    xrd_meas_arg = None
+    xrd_tol_arg = None
     slice_arg = None
     slice_png_arg = None
     iso_arg = None
@@ -6950,6 +6952,14 @@ def _cli(args):
         elif low == "--xrd-png":
             if i + 1 < len(args) and not args[i + 1].startswith("-"):
                 xrd_png_arg = args[i + 1]
+                i += 1
+        elif low in ("--xrd-measured", "--xrd-meas"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrd_meas_arg = args[i + 1]
+                i += 1
+        elif low == "--xrd-tol":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrd_tol_arg = args[i + 1]
                 i += 1
         elif low in ("--two-theta", "--xrd-range"):
             if i + 1 < len(args) and not args[i + 1].startswith("-"):
@@ -7647,6 +7657,53 @@ def _cli(args):
             print(T("（检测到 Windows 系统代理：%s，已自动使用）") % sys_px)
         print(T("提示：跨境高丢包链路下并发数几乎决定速度；有代理 / VPN 时走代理通常更快。"))
         return 0
+    if xrd_meas_arg is not None:
+        if structurelib is None:
+            print(T("结构引擎缺失（structurelib.py 没找到）。"))
+            return 1
+        # 结构既能用 --structure 给，也能用 --xrd-sim 给
+        cif_for_match = xrd_arg or structure_arg
+        if not cif_for_match:
+            print(T("XRD 比对需要同时给出 --structure <cif> 与 --xrd-measured <实测谱>。"))
+            return 1
+        try:
+            st_m = structurelib.parse_structure(cif_for_match)
+            model_m = structurelib.build_model(st_m)
+            meas_m = structurelib.read_powder_pattern(xrd_meas_arg)
+            lo = max(5.0, meas_m["min"])
+            hi = min(120.0, meas_m["max"])
+            sim_m = structurelib.powder_pattern(model_m, two_theta=(lo, hi), fwhm=0.12)
+            tol_m = float(xrd_tol_arg) if xrd_tol_arg else 0.3
+            res_m = structurelib.match_powder(sim_m, meas_m, tol=tol_m)
+        except Exception as exc:      # noqa: BLE001
+            print(T("XRD 比对失败：%s") % exc)
+            return 1
+        print(T("比对结果：r=%.3f，峰位命中 %d/%d，零点偏移 %.2f°，缩放 %.4f，平均偏差 %s°")
+              % (res_m["r"], res_m["hit"], res_m["total"], res_m["shift"],
+                 res_m["scale"],
+                 "%.3f" % res_m["mean_delta"] if res_m["mean_delta"] is not None else "-"))
+        _verdict = {"good": T("可信匹配"), "partial": T("部分匹配"),
+                    "poor": T("不匹配")}.get(res_m["verdict"], res_m["verdict"])
+        print(T("判定：%s（相关系数与峰位命中同时看，单一指标容易骗人）") % _verdict)
+        for _m in res_m["matches"][:10]:
+            if _m["obs"] is None:
+                print(T("  (%2d %2d %2d)  模拟 %6.2f°  实测缺失")
+                      % (_m["h"], _m["k"], _m["l"], _m["pred"]))
+            else:
+                print(T("  (%2d %2d %2d)  模拟 %6.2f°  实测 %6.2f°  Δ=%+.2f°")
+                      % (_m["h"], _m["k"], _m["l"], _m["pred"], _m["obs"], _m["delta"]))
+        out_m = xrd_png_arg or os.path.join(
+            results_dir(), "%s_XRD比对.png" % os.path.splitext(
+                os.path.basename(cif_for_match))[0])
+        try:
+            structurelib.render_xrd_match(
+                out_m, meas_m, sim_m, res_m,
+                title=T("XRD 峰位比对 · %s") % (st_m.get("name")
+                                             or os.path.basename(cif_for_match)))
+            print(T("比对图已保存：%s") % out_m)
+        except Exception as exc:      # noqa: BLE001
+            print(T("出比对图失败：%s") % exc)
+        return 0
     if xrd_arg is not None:
         if structurelib is None:
             print(T("结构引擎缺失（structurelib.py 没找到）。"))
@@ -7738,7 +7795,7 @@ def _cli(args):
             print(T("等值面已保存：%s（%d 个三角形，level=%.4g）")
                   % (out_i, surf["count"], level))
         return 0
-    if structure_arg is not None and bdf_arg is None:
+    if structure_arg is not None and bdf_arg is None and xrd_meas_arg is None:
         if structurelib is None:
             print(T("结构引擎缺失（structurelib.py 没找到）。"))
             return 1
@@ -12930,7 +12987,7 @@ def _run_gui():
     app.mainloop()
 
 
-_MANUAL_VERSION = "2.6.1"
+_MANUAL_VERSION = "2.7"
 _MANUAL_TITLE = "拉曼光谱工具 · 使用说明书"
 _MANUAL_MARKER = "（说明书版本：%s）" % _MANUAL_VERSION
 _MANUAL_MARKER_EN = "(guide version: %s)" % _MANUAL_VERSION
@@ -13577,6 +13634,24 @@ IT 号||IT number
 等值面已保存：%s（%d 个三角形，level=%.4g）||Isosurface saved: %s (%d triangles, level=%.4g)
 模拟衍射：%s（%d 条反射，2θ %.0f–%.0f°）||Simulated diffraction: %s (%d reflections, 2theta %.0f-%.0f deg)
 衍射图已保存：%s||Diffraction image saved: %s
+XRD 比对需要同时给出 --structure <cif> 与 --xrd-measured <实测谱>。||XRD matching needs both --structure <cif> and --xrd-measured <pattern>.
+XRD 比对失败：%s||XRD matching failed: %s
+比对结果：r=%.3f，峰位命中 %d/%d，零点偏移 %.2f°，缩放 %.4f，平均偏差 %s°||Result: r=%.3f, peaks matched %d/%d, zero shift %.2f deg, scale %.4f, mean |d2theta| %s deg
+判定：%s（相关系数与峰位命中同时看，单一指标容易骗人）||Verdict: %s (read the correlation together with the peak match; one number alone misleads)
+可信匹配||consistent
+部分匹配||partial match
+不匹配||no match
+XRD 峰位比对 · %s||XRD peak matching · %s
+比对图已保存：%s||Comparison image saved: %s
+出比对图失败：%s||Rendering the comparison image failed: %s
+实测 XRD 比对（v2.7 新增）||Matching a measured pattern (new in v2.7)
+  · 回答一个问题：手上这套 CIF 和这张实测谱对不对得上||  - answers one question: does this CIF agree with this measured pattern?
+  · 在零点偏移（±1°）与晶格缩放（±0.5%）上搜索，给相关系数 r 与峰位命中率两个指标||  - searches zero shift and lattice scale, reporting both r and the peak match rate
+  · 判读：r ≥ 0.80 且命中 ≥ 80% 判“可信匹配”，否则“部分匹配 / 不匹配”||  - verdict: r >= 0.80 and matched >= 80% -> consistent, otherwise partial / no match
+  · 出图：上带实测曲线、下带模拟棒图、底部标命中||  - figure: measured curve on top, simulated sticks below, hits marked
+  · 这是交叉验证，不是精修：不输出晶格参数与原子位置||  - cross-checking, not refinement: no lattice parameters or atomic positions
+  (%2d %2d %2d)  模拟 %6.2f°  实测缺失||  (%2d %2d %2d)  simulated %6.2f deg, no observed peak
+  (%2d %2d %2d)  模拟 %6.2f°  实测 %6.2f°  Δ=%+.2f°||  (%2d %2d %2d)  simulated %6.2f deg, observed %6.2f deg, delta %+.2f deg
 打不开结构文件：%s||Cannot open the structure file: %s
 结构：%s（%s，%d 原子，%d 键，体积 %.2f Å³）||Structure: %s (%s, %d atoms, %d bonds, volume %.2f A3)
 结构图已保存：%s||Structure image saved: %s
@@ -15191,6 +15266,14 @@ Q13 能把界面换成英文吗？
     否则跨晶胞的键会把体积算错一倍（实测石英三个 Si 位曾算出 2.63/2.63/3.78 Å³，
     修正后都是 2.135 Å³，Baur 0.28%）。
 
+实测 XRD 比对（v2.7 新增）
+  --structure 结构.cif --xrd-measured 实测.csv [--xrd-tol 0.3] [--xrd-png 图.png]
+  · 回答一个问题：手上这套 CIF 和这张实测谱对不对得上
+  · 在零点偏移（±1°）与晶格缩放（±0.5%）上搜索，给相关系数 r 与峰位命中率两个指标
+  · 判读：r ≥ 0.80 且命中 ≥ 80% 判“可信匹配”，否则“部分匹配 / 不匹配”
+  · 出图：上带实测曲线、下带模拟棒图、底部标命中
+  · 这是交叉验证，不是精修：不输出晶格参数与原子位置
+
 报告
   【晶体结构】一节会输出：结构图 + 三视图 + 晶胞/空间群/配位参数表 +
   模拟 XRD 图与主峰表。"""),
@@ -16102,6 +16185,16 @@ Geometry
     boundary point the wrong way and the volume comes out up to 2x wrong
     (quartz once gave 2.63 / 2.63 / 3.78 A3; it is 2.135 A3 for all three,
     Baur 0.28%).
+
+Matching a measured pattern (new in v2.7)
+  --structure FILE.cif --xrd-measured PATTERN.csv [--xrd-tol 0.3] [--xrd-png OUT.png]
+  - answers one question: does this CIF agree with this measured pattern?
+  - searches zero shift (+/-1 deg) and lattice scale (+/-0.5%) and reports both the
+    correlation r and the fraction of simulated peaks that have an observed partner;
+  - verdict: r >= 0.80 and matched >= 80% -> consistent, otherwise partial / no match;
+  - the figure stacks the measured curve above the simulated sticks and marks hits;
+  - this is cross-checking, not a refinement: no lattice parameters or atomic
+    positions are refined.
 
 In the report
   The [Crystal structure] section adds: structure image, three views, a cell /

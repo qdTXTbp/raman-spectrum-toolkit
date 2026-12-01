@@ -1243,6 +1243,342 @@ def render_three_views(path, model, titles=None, opts=None, gap=18, label_h=34,
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# 实测粉末衍射：读入 + 与模拟峰位比对
+# ---------------------------------------------------------------------------
+# 用途：手上有一张实测 XRD（两列文本/CSV），想知道"这套 CIF 到底对不对得上"。
+# 只做峰位与整体形状的比对，不做精修——精修要精修程序和仪器标定，这里给的是交叉验证。
+def read_powder_pattern(src, x_col=0, y_col=1):
+    """读实测谱：两列数字（2θ, 强度）。自动跳过注释行，按 2θ 升序整理。"""
+    if os.path.isfile(str(src)):
+        with open(str(src), "r", encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+        name = os.path.basename(str(src))
+    else:
+        text = str(src)
+        name = "<text>"
+    xs, ys = [], []
+    for raw in text.replace("\r\n", "\n").split("\n"):
+        line = raw.strip()
+        if not line or line[0] in "#;/!" or line[0].isalpha():
+            continue
+        parts = re.split(r"[,;\t ]+", line)
+        if len(parts) <= max(x_col, y_col):
+            continue
+        try:
+            xv = float(parts[x_col].replace(",", "."))
+            yv = float(parts[y_col].replace(",", "."))
+        except ValueError:
+            continue
+        xs.append(xv)
+        ys.append(yv)
+    if len(xs) < 20:
+        raise StructureError("bad_powder_data", count=len(xs))
+    order = sorted(range(len(xs)), key=lambda i: xs[i])
+    xs = [xs[i] for i in order]
+    ys = [ys[i] for i in order]
+    # 合并同一 2θ 的重复点（有的导出会有重复行）
+    mxs, mys = [xs[0]], [ys[0]]
+    for x, y in zip(xs[1:], ys[1:]):
+        if abs(x - mxs[-1]) < 1e-9:
+            mys[-1] = max(mys[-1], y)
+        else:
+            mxs.append(x)
+            mys.append(y)
+    top = max(mys) or 1.0
+    return {"two_theta": mxs, "intensity": [100.0 * v / top for v in mys],
+            "min": mxs[0], "max": mxs[-1], "points": len(mxs), "name": name}
+
+
+def _rolling_median(vals, window):
+    """滑动中值：当"基线"用，噪声和窄峰都能被它滤掉。"""
+    n = len(vals)
+    if n < 3 or window < 3:
+        return list(vals)
+    half = window // 2
+    out = []
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        seg = sorted(vals[lo:hi])
+        out.append(seg[len(seg) // 2])
+    return out
+
+
+def pick_powder_peaks(xs, ys, prominence=0.04, min_sep=0.12):
+    """找实测峰：局部极大 + 相对突出度门槛 + 最小间距。返回 [(2θ, 相对强度)]。
+
+    噪声大的实测谱里"局部极大"遍地都是（第一版在合成谱上挑出 308 个峰，
+    导致任何物相都能"命中"）。这里改成对**扣掉滑动中值基线之后**的信号判峰，
+    门槛取 max(prominence*最大值, 4 倍噪声)，噪声用 MAD 估。
+    """
+    n = len(ys)
+    if n < 3:
+        return []
+    top = max(ys) or 1.0
+    step = (xs[-1] - xs[0]) / max(1, n - 1)
+    base_win = max(5, int(2.0 / max(1e-9, step)) | 1)      # 约 2° 的滑动中值
+    smooth_win = max(3, int(0.06 / max(1e-9, step)) | 1)   # 约 0.06° 平滑，压噪声
+    base = _rolling_median(ys, base_win)
+    sig = _smooth([ys[i] - base[i] for i in range(n)], smooth_win)
+    resid = [ys[i] - base[i] - sig[i] for i in range(n)]
+    ordered = sorted(resid)
+    med = ordered[len(ordered) // 2]
+    noise = 1.4826 * (sorted(abs(v - med) for v in resid)[len(resid) // 2]) or 1e-9
+    floor = max(prominence * top, 4.0 * noise)
+    win = max(2, int(min_sep / max(1e-9, step)))
+    cands = []
+    for i in range(1, n - 1):
+        if sig[i] < sig[i - 1] or sig[i] < sig[i + 1]:
+            continue
+        if sig[i] < floor:
+            continue
+        cands.append(i)
+    picked = []
+    for i in sorted(cands, key=lambda k: -ys[k]):
+        if any(abs(xs[i] - xs[j]) < min_sep for j in picked):
+            continue
+        picked.append(i)
+    picked.sort()
+    return [(xs[i], ys[i]) for i in picked]
+
+
+def _interp(xs, ys, x):
+    """线性插值（xs 升序）；越界返回 None。"""
+    if not xs or x < xs[0] or x > xs[-1]:
+        return None
+    lo, hi = 0, len(xs) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if xs[mid] <= x:
+            lo = mid
+        else:
+            hi = mid
+    span = xs[hi] - xs[lo]
+    if span <= 0:
+        return ys[lo]
+    f = (x - xs[lo]) / span
+    return ys[lo] + (ys[hi] - ys[lo]) * f
+
+
+def _smooth(vals, window=5):
+    """滑动平均：实测谱带噪声时，直接算相关系数会被噪声压到 0.7 以下。"""
+    n = len(vals)
+    if n < 3 or window < 2:
+        return list(vals)
+    half = window // 2
+    out = []
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        seg = vals[lo:hi]
+        out.append(sum(seg) / len(seg))
+    return out
+
+
+def _pearson(a, b):
+    n = min(len(a), len(b))
+    if n < 3:
+        return 0.0
+    ma = sum(a[:n]) / n
+    mb = sum(b[:n]) / n
+    num = sum((a[i] - ma) * (b[i] - mb) for i in range(n))
+    da = math.sqrt(sum((a[i] - ma) ** 2 for i in range(n)))
+    db = math.sqrt(sum((b[i] - mb) ** 2 for i in range(n)))
+    if da <= 0 or db <= 0:
+        return 0.0
+    return num / (da * db)
+
+
+def match_powder(sim, meas, tol=0.3, shift_range=(-1.0, 1.0), shift_step=0.02,
+                 scale_range=(0.995, 1.005), scale_step=0.001, min_rel=5.0,
+                 max_peaks=30):
+    """实测 vs 模拟：搜索（零点偏移, 晶格缩放），给出相关系数与峰位命中率。
+
+    * 相关系数 r：把模拟曲线按当前 (shift, scale) 挪到实测坐标上，逐点比形状。
+    * 峰位命中：模拟里相对强度 ≥ min_rel 的峰，在实测里 tol 度内有峰就算命中。
+    两项都返回，判读由调用方决定——单一数字容易骗人，所以给两个。
+    """
+    sx = list(sim["two_theta"])
+    sy = list(sim["intensity"])
+    mx = list(meas["two_theta"])
+    my = list(meas["intensity"])
+    mpeaks = pick_powder_peaks(mx, my)
+
+    best = None
+    sh = float(shift_range[0])
+    scales = []
+    sc = float(scale_range[0])
+    while sc <= float(scale_range[1]) + 1e-12:
+        scales.append(round(sc, 6))
+        sc += float(scale_step)
+    while sh <= float(shift_range[1]) + 1e-12:
+        for scale in scales:
+            sim_at = []
+            meas_at = []
+            for i, x in enumerate(sx):
+                # 模拟位置 x 在实测坐标里应该是 x*scale + shift（早先写成 (x-sh)/scale，
+                # 符号反了：真值 +0.15° 会被搜成 -0.16°）
+                xm = x * scale + sh
+                v = _interp(mx, my, xm)
+                if v is None:
+                    continue
+                sim_at.append(sy[i])
+                meas_at.append(v)
+            if len(sim_at) < 30:
+                continue
+            # 先扣掉各自的滑动中值基线，再轻微平滑：噪声和背景对逐点
+            # 相关系数的杀伤比想象的大（不扣基线时石英只有 0.68）
+            _w = max(5, int(2.0 / max(1e-9, (sx[-1] - sx[0]) / max(1, len(sx) - 1))) | 1)
+            _sa = _smooth(sim_at, 5)
+            _ma = _smooth(meas_at, 5)
+            _sb = _rolling_median(_sa, _w)
+            _mb = _rolling_median(_ma, _w)
+            r = _pearson([_sa[i] - _sb[i] for i in range(len(_sa))],
+                         [_ma[i] - _mb[i] for i in range(len(_ma))])
+            if best is None or r > best["r"]:
+                best = {"r": r, "shift": round(sh, 4), "scale": scale,
+                        "points": len(sim_at)}
+        sh += float(shift_step)
+    if best is None:
+        raise StructureError("no_overlap")
+
+    # 用最佳参数算峰位命中
+    strong = [ref for ref in sim.get("reflections", [])
+              if ref.get("rel", 0.0) >= min_rel]
+    strong.sort(key=lambda ref: -ref["rel"])
+    strong = strong[:max_peaks]
+    matched, deltas = [], []
+    for ref in strong:
+        pred = ref["two_theta"] * best["scale"] + best["shift"]
+        near = None
+        for px, py in mpeaks:
+            d = abs(px - pred)
+            if d <= tol and (near is None or d < near[1]):
+                near = (px, d, py)
+        if near is not None:
+            matched.append({"h": ref["h"], "k": ref["k"], "l": ref["l"],
+                            "sim": ref["two_theta"], "pred": pred,
+                            "obs": near[0], "delta": near[0] - pred,
+                            "rel": ref.get("rel", 0.0)})
+            deltas.append(abs(near[1]))
+        else:
+            matched.append({"h": ref["h"], "k": ref["k"], "l": ref["l"],
+                            "sim": ref["two_theta"], "pred": pred,
+                            "obs": None, "delta": None, "rel": ref.get("rel", 0.0)})
+    hit = sum(1 for m in matched if m["obs"] is not None)
+    recall = hit / float(len(matched)) if matched else 0.0
+    # 实测峰里被解释掉的比例（少一个强峰没对上，说明可能有第二相）
+    used = [m["obs"] for m in matched if m["obs"] is not None]
+    explained = sum(1 for px, _py in mpeaks
+                    if any(abs(px - u) <= tol for u in used))
+    precision = explained / float(len(mpeaks)) if mpeaks else 0.0
+    if best["r"] >= 0.80 and recall >= 0.80:
+        verdict = "good"
+    elif best["r"] >= 0.60 and recall >= 0.55:
+        verdict = "partial"
+    else:
+        verdict = "poor"
+    return {"r": round(best["r"], 4), "shift": best["shift"], "scale": best["scale"],
+            "recall": round(recall, 4), "precision": round(precision, 4),
+            "hit": hit, "total": len(matched), "verdict": verdict,
+            "mean_delta": round(sum(deltas) / len(deltas), 4) if deltas else None,
+            "matches": matched, "observed_peaks": mpeaks,
+            "tol": tol, "points": best["points"]}
+
+
+def render_xrd_match(path, meas, sim, result, title="", opts=None,
+                     return_geometry=False):
+    """把实测曲线、模拟棒图与命中情况画在一张图上。"""
+    if not _HAVE_PIL:
+        raise StructureError("no_pillow")
+    opts = dict(opts or {})
+    width = int(opts.get("width") or 980)
+    height = int(opts.get("height") or 540)
+    su = 2
+    W, H = width * su, height * su
+    img = Image.new("RGB", (W, H), opts.get("bg") or (16, 18, 24))
+    draw = ImageDraw.Draw(img, "RGBA")
+    pad = 18 * su
+    title_h = (32 * su) if title else 0
+    note_h = 26 * su
+    plot = (pad + 46 * su, pad + title_h, W - pad, H - pad - note_h)
+
+    mx = meas["two_theta"]
+    my = meas["intensity"]
+    lo = max(min(mx), min(sim["two_theta"]))
+    hi = min(max(mx), max(sim["two_theta"]))
+    if hi <= lo:
+        lo, hi = min(mx), max(mx)
+    top = max(max(my), 105.0)
+
+    # 上下分带：上面画实测曲线，下面画模拟棒图 —— 叠在一起谁也读不出来
+    band_h = plot[3] - plot[1]
+    curve_bottom = plot[1] + band_h * 0.72
+    curve_h = curve_bottom - plot[1]
+
+    def sx(v):
+        return plot[0] + (v - lo) / max(1e-9, hi - lo) * (plot[2] - plot[0])
+
+    def sy(v):
+        return curve_bottom - (v / top) * curve_h
+
+    # 网格（只在曲线带里）
+    for k in range(5):
+        y = plot[1] + k * curve_h / 4.0
+        draw.line([plot[0], y, plot[2], y], fill=(38, 44, 56, 150), width=1)
+        draw.text((plot[0] - 8 * su, y), "%d" % int(top * (1 - k / 4.0)),
+                  font=_font(max(9, int(height / 52))), fill=(140, 148, 162), anchor="rm")
+    # 实测曲线
+    pts = [(sx(x), sy(y)) for x, y in zip(mx, my) if lo <= x <= hi]
+    if len(pts) > 1:
+        draw.line(pts, fill=(90, 170, 255, 255), width=max(1, su))
+    # 分带线
+    draw.line([plot[0], curve_bottom + 4 * su, plot[2], curve_bottom + 4 * su],
+              fill=(70, 78, 92, 200), width=1)
+    # 模拟棒图（按最佳 shift/scale 挪到实测坐标，从底线向上）
+    stick_top = curve_bottom + 4 * su
+    stick_max = band_h * 0.22
+    for ref in sim.get("reflections", []):
+        if ref.get("rel", 0) < 2.0:
+            continue
+        x = ref["two_theta"] * result["scale"] + result["shift"]
+        if not (lo <= x <= hi):
+            continue
+        h = (ref.get("rel", 0.0) / 100.0) * stick_max
+        draw.line([sx(x), stick_top, sx(x), stick_top + h],
+                  fill=(255, 170, 70, 230), width=max(1, su))
+    # 命中标记（画在棒图下方，短刻度）
+    for m in result.get("matches", []):
+        if m["obs"] is None:
+            continue
+        x = sx(m["pred"])
+        draw.line([x, stick_top + stick_max + 5 * su, x, stick_top + stick_max + 12 * su],
+                  fill=(120, 230, 140, 220), width=max(1, su))
+    f_note = _font(max(9, int(height / 50)))
+    if title:
+        draw.text((pad, 12 * su), title, font=_font(max(12, int(height / 30))),
+                  fill=(236, 240, 248))
+    note = ("r=%.3f · 峰位命中 %d/%d · 零点 %.2f° · 缩放 %.4f · 平均偏差 %s°"
+            % (result["r"], result["hit"], result["total"], result["shift"],
+               result["scale"],
+               "%.3f" % result["mean_delta"] if result["mean_delta"] is not None else "-"))
+    draw.text((pad, H - 20 * su), note, font=f_note, fill=(150, 158, 172))
+    draw.text((plot[0] + 6 * su, plot[1] + 2 * su), "实测", font=f_note,
+              fill=(90, 170, 255), anchor="la")
+    draw.text((plot[0] + 6 * su, stick_top + 2 * su), "模拟", font=f_note,
+              fill=(255, 170, 70), anchor="la")
+    img = img.resize((width, height), Image.LANCZOS)
+    if path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        img.save(path)
+    if return_geometry:
+        return {"image": img, "plot": plot, "width": width, "height": height}
+    return path
+
+
 # ---------------------------------------------------------------------------
 # 体数据（CUBE / XSF / grd）：切片与等值面
 # ---------------------------------------------------------------------------

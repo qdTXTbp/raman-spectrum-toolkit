@@ -37,7 +37,7 @@
 | **图例摆放** | **几条谱线就列几条**（不再只列前 12 条），放不下自动分列；图例画在**绘图区外面**（默认右侧留白），谱线再密也不遮挡；位置可选右侧留白 / 上方 / 下方 / 图内自由位置 / 不显示，也能在预览窗口里**按住图例直接拖**，位置记住、导出沿用 |
 | **批量与报告** | 整目录批处理 + 汇总表、自包含 HTML 分析报告（图片内嵌，可打印成 PDF） |
 | **晶体结构**（v2.6） | CIF/INS/POSCAR/PDB → 三维球棍/多面体模型，**拖动旋转、滚轮缩放、中键平移**，点两个原子量键长，导出当前视角与**三视图**；标题/图例位置可编辑且**永不遮挡结构**；在线检索 COD / AMCSD / RRUFF 并一键入库 |
-| **衍射与体数据**（v2.6） | 由结构算**模拟粉末 XRD**（峰位对标文献）、多面体体积与畸变、CUBE/XSF 体数据的切片与等值面、BDF/Wulff 晶体形貌、磁矩箭头 |
+| **衍射与体数据**（v2.6/2.7） | 由结构算**模拟粉末 XRD**（峰位对标文献）、**实测 XRD 与模拟峰位比对**（相关系数 + 命中率）、多面体体积与畸变、CUBE/XSF 体数据的切片与等值面、BDF/Wulff 晶体形貌、磁矩箭头 |
 
 <table>
 <tr>
@@ -197,6 +197,7 @@ jws2csv.py --structure Cordierite.cif                 # 三维结构图
 jws2csv.py --xrd-sim Cordierite.cif --xrd-png xrd.png # 模拟粉末衍射
 jws2csv.py --structure Cordierite.cif --bdf faces.bdf --morph-png m.png
 jws2csv.py --volume density.cube --slice c,20 --slice-png s.png
+jws2csv.py --structure C.cif --xrd-measured measured.csv   # 实测谱 vs 模拟峰位比对
 jws2csv.py --struct-search 石英                       # 在线检索
 jws2csv.py --struct-fetch cod:9005251                 # 下载入库
 ```
@@ -368,7 +369,7 @@ Bandwidth cannot be fixed, so everything obtainable from the code side is now ta
 If it really is too slow, start with `fair_oriented` (271 KB), or download the zip with a browser on
 a well-connected network and use "Import local zip...".
 
-### Crystal structure, diffraction and volumetric data (new in v2.6)
+### Crystal structure, diffraction and volumetric data (v2.6 / v2.7)
 
 Everything here is implemented in this repository: no third-party crystallography
 binary is bundled or modified (VESTA's licence forbids redistributing its own
@@ -394,6 +395,10 @@ unaffected.
   Debye-Waller + pseudo-Voigt; quartz 26.64 deg and calcite 29.40 deg for Cu Ka
   match the literature. Relative intensities for peak-position cross-checking,
   not a Rietveld refinement.
+* **Matching a measured pattern** (v2.7): give a two-column measured pattern and a
+  CIF; the tool searches zero shift and lattice scale, then reports the correlation r
+  and the fraction of simulated peaks with an observed partner. Cross-checking, not a
+  refinement.
 * **Volumetric data** CUBE / XSF slices (colour fill, contours, colour bar) and
   isosurfaces; grids above 80^3 are decimated automatically.
 * **Morphology** BDF input and Wulff construction by half-space intersection.

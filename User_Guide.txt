@@ -1,6 +1,6 @@
 ﻿Raman Spectrum Toolkit  User Guide
 (JASCO .jws conversion - Raman peak analysis - mineral identification)
-(guide version: 2.6.1)
+(guide version: 2.7)
 ============================================================
 
 In one sentence:
@@ -988,6 +988,16 @@ Geometry
     boundary point the wrong way and the volume comes out up to 2x wrong
     (quartz once gave 2.63 / 2.63 / 3.78 A3; it is 2.135 A3 for all three,
     Baur 0.28%).
+
+Matching a measured pattern (new in v2.7)
+  --structure FILE.cif --xrd-measured PATTERN.csv [--xrd-tol 0.3] [--xrd-png OUT.png]
+  - answers one question: does this CIF agree with this measured pattern?
+  - searches zero shift (+/-1 deg) and lattice scale (+/-0.5%) and reports both the
+    correlation r and the fraction of simulated peaks that have an observed partner;
+  - verdict: r >= 0.80 and matched >= 80% -> consistent, otherwise partial / no match;
+  - the figure stacks the measured curve above the simulated sticks and marks hits;
+  - this is cross-checking, not a refinement: no lattice parameters or atomic
+    positions are refined.
 
 In the report
   The [Crystal structure] section adds: structure image, three views, a cell /
