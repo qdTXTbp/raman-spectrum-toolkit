@@ -1,6 +1,6 @@
 ﻿Raman Spectrum Toolkit  User Guide
 (JASCO .jws conversion - Raman peak analysis - mineral identification)
-(guide version: 2.5)
+(guide version: 2.6)
 ============================================================
 
 In one sentence:
@@ -48,6 +48,9 @@ Language
 17. Common tasks
 18. Frequently asked questions
 19. Relation to the RRUFF tools
+20. Crystal structure view (new in v2.6)
+21. Diffraction and geometry (new in v2.6)
+22. Volumetric data and morphology (new in v2.6)
 
 
 ============================================================
@@ -895,10 +898,12 @@ The tools listed on the RRUFF "Tools" page, and how this tool covers them:
                       scoring and candidate ranking -> covered, with F1 scoring
                       and whole-library unknown-spectrum identification
                       (chapter 11)
-  XtalDraw / USPEX    three-dimensional crystal structure drawing and structure
-                      prediction -> NOT covered: they are crystallography and
-                      first-principles modelling tools, a different line of work
-                      from Raman data processing
+  XtalDraw            3D crystal structure drawing -> covered since v2.6 by a
+                      native viewer: CIF parsing, symmetry expansion, ball/stick
+                      and polyhedra rendering, rotate/zoom/pan, bond-length
+                      measurement and three-view export (chapter 20)
+  USPEX               first-principles structure prediction -> not covered: that
+                      is a modelling tool, a different line of work
 
 Features added beyond those tools
   - RRUFF packages (Raman / IR / XRD / chemistry) with local search, bulk fetch
@@ -914,6 +919,110 @@ Extending the tool
   - The reference library is plain CSV (first column X, second column
     intensity); standards from any source can take part in comparison and
     pairing.
+
+============================================================
+20. Crystal structure view (new in v2.6)
+============================================================
+
+[File -> Crystal structure view (CIF)...], or the [Structure view...] button
+on the right toolbar.
+
+What it opens
+  - any .cif / .amc file;
+  - if a mineral is already assigned, the tool first looks in the local library
+    (工具数据/晶体结构/) by RRUFF ID or mineral name, and only asks for a file
+    when nothing matches.
+
+What you can do
+  - drag to rotate, wheel to zoom, middle button (or Shift+drag) to pan,
+    double-click to reset;
+  - [Along a / b / c] jumps to an orthographic view;
+  - click two atoms to measure a bond length (A), shown on the canvas and in
+    the info panel;
+  - [Export current view...] renders 1600x1200 with the current camera;
+  - [Export three views...] renders the a/b/c orthographic projections side by
+    side, with the horizontal/vertical axes labelled automatically.
+
+Export settings (the preview follows immediately)
+  Title        defaults to the structure name, free text (e.g. put the Raman
+               band assignment in it)
+  Legend       right / top / bottom / inside / hidden
+  Info line    turn it off to get a larger drawing area
+  The layout reserves text bands first and fits the structure into what is
+  left, so text can never cover the atoms.
+
+Local library and online search
+  [File -> Online structure search (COD / AMCSD / RRUFF)...]
+  - type a mineral name or a formula, press Enter (runs in a background thread);
+  - select a row and press [Download and view]: the file is stored with a
+    "# source: SITE ID" header and opened in the 3D window;
+  - all three sites are flaky from mainland China; each source accepts a custom
+    mirror through the settings keys struct_base_cod / struct_base_amcsd /
+    struct_base_rruff.
+
+About VESTA
+  VESTA's licence forbids redistribution, so this tool ships none of its files.
+  Structure rendering here is native (Pillow, no numpy/matplotlib). When you
+  need what only VESTA does, use [Open with VESTA] to hand the CIF over.
+
+============================================================
+21. Diffraction and geometry (new in v2.6)
+============================================================
+
+Simulated powder diffraction (relative intensities; peak-position
+cross-check only, NOT a Rietveld refinement)
+  --xrd-sim FILE.cif [--two-theta 5,90] [--wavelength 1.5406] [--xrd-png OUT.png]
+  - structure factor + Lorentz-polarisation + multiplicity (summing over half
+    the reciprocal space already includes multiplicity) + Debye-Waller from the
+    CIF Uiso + pseudo-Voigt profile;
+  - the strongest peaks are labelled with (hkl). Checked against the literature:
+    quartz 26.64 deg and calcite 29.40 deg for Cu Ka, quartz (101) d = 3.343 A;
+    all three are assertions in the test suite.
+
+Geometry
+  - bonds are counted only between a metal/metalloid and an anion. Summing
+    covalent radii alone also "bonds" Zr-Si at 2.99 A and the second-neighbour
+    Ca-O shell, which inflated zircon Si to CN 5 and calcite Ca to CN 8;
+  - polyhedral volume and distortion (Baur index, bond-length variance). The
+    vertices use periodic-image positions; otherwise bonds crossing the cell
+    boundary point the wrong way and the volume comes out up to 2x wrong
+    (quartz once gave 2.63 / 2.63 / 3.78 A3; it is 2.135 A3 for all three,
+    Baur 0.28%).
+
+In the report
+  The [Crystal structure] section adds: structure image, three views, a cell /
+  space-group / coordination table, plus the simulated XRD plot and its main
+  peaks.
+
+============================================================
+22. Volumetric data and morphology (new in v2.6)
+============================================================
+
+Volumetric data: display only, never computed here
+  --volume density.cube --slice c,20 --slice-png slice.png
+  --volume density.cube --iso 0.5 --iso-png iso.png
+  - reads CUBE (bohr by default; ANGSTROM in the file switches to A) and XSF;
+  - slices: any axis, any layer, colour fill + contour lines + colour bar, with
+    the data aspect ratio preserved;
+  - isosurfaces: per-cell edge intersection fanned into triangles; grids above
+    80^3 are decimated automatically;
+  - electron density, ELF and charge-density differences are produced by a DFT
+    code; this tool displays them.
+
+Crystal morphology (BDF / Wulff)
+  --structure FILE.cif --bdf FACES.bdf --morph-png OUT.png
+  - BDF accepts "h k l d", "h k l", or "{100} 1.0" (a form expands to all six
+    directions);
+  - distance convention: d = d_hkl/2 * coefficient (origin at the cell centre,
+    so a cubic {100} morphology is the unit cell itself);
+  - verified shapes: {100} -> cube (6 faces, 8 vertices); {111} -> octahedron
+    (8, 6); {100}+{111} 2.0 -> cuboctahedron (14, 12); {100}+{110} -> rhombic
+    dodecahedron (12, 14).
+
+Magnetic moments
+  When a CIF carries _atom_site_moment_cartn_x/y/z (or crystalaxis_*),
+  magnetic_arrows() returns arrow endpoints and magnitudes in uB that can be
+  overlaid on the structure view.
 
 ============================================================
 End of the guide. Good luck with your experiments!

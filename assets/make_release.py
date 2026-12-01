@@ -89,7 +89,9 @@ def stage_package(exe_path):
 
     src_dir = os.path.join(target, "源码")
     os.makedirs(src_dir, exist_ok=True)
-    shutil.copy2(os.path.join(ROOT, "jws2csv.py"), os.path.join(src_dir, "jws2csv.py"))
+    for name in ("jws2csv.py", "structurelib.py", "structure_data.py",
+                 "structure_import.py", "structure_db.py"):
+        copy_into(os.path.join(ROOT, name), os.path.join(src_dir, name))
     copy_into(os.path.join(ROOT, "启动拉曼光谱工具.bat"),
               os.path.join(src_dir, "启动拉曼光谱工具.bat"))
     copy_into(os.path.join(ROOT, "tests"), os.path.join(src_dir, "tests"))
