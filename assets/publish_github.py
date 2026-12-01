@@ -242,7 +242,7 @@ def main():
         _st, rel = call("POST", "%s/repos/%s/%s/releases" % (API, OWNER, REPO),
                         {"tag_name": tag, "target_commitish": "main",
                          "name": "%s · 拉曼光谱工具 Raman Spectrum Toolkit" % tag,
-                         "body": RELEASE_BODY.replace("__TAG__", tag),
+                         "body": release_body(tag),
                          "draft": False, "prerelease": False})
         print("· Release 已创建：%s" % rel.get("html_url"))
 
@@ -262,66 +262,46 @@ def main():
     print("\n完成 → https://github.com/%s/%s" % (OWNER, REPO))
 
 
-RELEASE_BODY = """## 拉曼光谱工具 · Raman Spectrum Toolkit __TAG__
+def changelog_section(version=None):
+    """取 CHANGELOG 里某一版的小节正文（去掉标题行），用来生成 Release 说明。
 
-JASCO `.jws` 光谱转换 · 拉曼峰分析 · 矿物鉴定（中英双语，Windows 绿色版）
+    以前这份正文是写死在脚本里的，发 v2.6 时贴的还是 v2.5 的内容；
+    改成从 CHANGELOG 取，正文与版本天然一致。
+    """
+    ver = (version or version_of_code()).lstrip("v")
+    try:
+        with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as fh:
+            lines = [ln.rstrip() for ln in fh]
+    except OSError:
+        return ""
+    out, grab = [], False
+    for line in lines:
+        if line.startswith("## "):
+            if grab:
+                break
+            grab = line[3:].strip().lstrip("v") == ver
+            continue
+        if grab:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
+def release_body(tag):
+    """Release 正文：说明 + 下载方式 + CHANGELOG 最新一节的要点。"""
+    intro = """## 拉曼光谱工具 · Raman Spectrum Toolkit {tag}
+
+JASCO `.jws` 光谱转换 · 拉曼峰分析 · 矿物鉴定 · 晶体结构 · 衍射 · 体数据（中英双语，Windows 绿色版）
 
 ### 下载
 下载下面的压缩包，解压到任意目录，双击 `RamanSpectrumToolkit.exe` 即可。
 免安装、不写注册表，所有数据都写在解压目录的 `工具数据/` 里。
-
-### 本次新增
-- **图例不再压谱线，位置也由你定**。
-  以前图例固定画在**绘图区里的右上角**，靠一层白底卡片“盖住但读得清”——
-  堆叠图上曲线从下到上铺满整幅，图例必然压掉一块谱线。
-  - **位置可选**：右侧留白（默认）/ 上方 / 下方 / 图内自由位置 / 不显示；
-    选“上方”“下方”时绘图区、标题、横坐标标题会一起让开，互不叠字。
-  - **可以直接拖**：在叠加图预览窗口里按住图例拖到任意位置，松手即定位；
-    按在图上别处仍然是“加峰位”，两种操作互不干扰（拖动时有虚线预览框）。
-  - **位置会记住**：写进设置文件，导出 PNG 和下次预览都用同一个位置；
-    【设置 → 高级设置 → 图幅与图例】里也能选。
-  - **条目数不再被砍**：以前“图例只列前 12 条”，20 条谱线就有 8 条对不上号。
-    现在**几条谱线就列几条**，竖着放不下自动分列（最多 4 列），
-    实在放不下才省略并写明“还有 N 条没列”。
-  - 对所有出图生效：叠加图、瀑布图、鉴定对比图、配对对比报告、主界面预览，
-    命令行 `--legend-pos right|top|bottom|inside|none`。
-  - 修掉连带 bug：配对对比报告选“下方”时排名表让开了、
-    但“最佳配对峰位对照”表没跟着让，两张表会叠字——现在一起下移。
-
-### 顺带回顾上一版
-- **下载数据库又快又稳**：后台下载 + 进度条 + 实时速率 + 剩余时间 + 取消；
-  断点续传（切法记在 `.part.meta`，中途改并发数也能续）；并发默认 32 路（1~128）；
-  **动态领活**消除“慢尾”；可填代理；自动重试；长度校验。
-  真实链路同一时段 A/B：静态均分 39.1 s → 动态领活 23.2 s，快 1.69 倍。
-- **批量配对**：一个文件夹 × 一组参考谱，**对不上的排在最前面**；
-  命令行 `--pair-batch 文件夹 [--pair-ref 参考谱文件夹]`。
-- **批量鉴定**：命令行 `--identify-batch 文件夹 [--identify-top 5]`。
-  汇总表只给辅助数据（综合分 / F1 / 强峰命中 / 相关系数 / 谱角 / 领先分），
-  判读只是提示，**最终是哪个物相由你自己核对峰位与谱型来判**。
-- 叠加图「先预览、左键加峰 / 右键删峰、确认后再导出」。
-
-### 修复
-- 配对对比报告选“下方”图例时，排名表与峰位对照表叠字。
-- 鉴定结论里“仅领先第二名”偶尔显示负数——现在夹到 0。
-- RRUFF 数据包对话框的表头在英文模式下没有翻译。
-
-### 画质与稳定性
-- 十套自测合计 **308 项全部通过**，其中新增的 `tests/test_legend_layout.py`
-  （62 项）逐项检查 right/top/bottom 的图例框与绘图区**零重叠**、
-  inside 落在图内且听比例坐标、40 条谱线自动分列后条目齐全、
-  拖动往返位置不漂、图例位置能存能读能还原、配对报告两张表不重叠，
-  并在真实 Tk 窗口里**模拟一次鼠标拖动**，验证位置被写进设置且导出沿用同一位置。
-- 中英两份说明书（`使用说明.txt` / `User_Guide.txt`）同步更新至 2.5。
-
-### 已知口径（不是 bug）
-- 只识别到 **1 个峰**的谱，F1 一律记 0（命中 < 2 不算识别），综合分因此封顶 50、
-  会一直停在「部分匹配」档。这是刻意的：单个峰不足以定案，宁可让人工去看。
-
-### 数据说明
-参考谱与数据包来自 RRUFF 项目与 Raman Open Database，请遵守其使用条款；
-本工具与上述项目无隶属关系。
 """
-
-
-if __name__ == "__main__":
-    main()
+    notes = changelog_section(tag)
+    body = intro.format(tag=tag)
+    if notes:
+        body += "\n### 本次更新\n" + notes + "\n"
+    body += ("\n### 说明\n"
+             "- 模拟粉末衍射只给峰位与相对强度，用于交叉验证，不是 Rietveld 精修。\n"
+             "- 体数据只做显示：电子密度 / ELF / 差分电荷请先用 DFT 算好再导入。\n"
+             "- 不打包任何第三方晶体学软件（VESTA 的许可禁止再分发）。\n")
+    return body

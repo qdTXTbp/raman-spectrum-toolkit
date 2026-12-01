@@ -1,6 +1,6 @@
 ﻿Raman Spectrum Toolkit  User Guide
 (JASCO .jws conversion - Raman peak analysis - mineral identification)
-(guide version: 2.6)
+(guide version: 2.6.1)
 ============================================================
 
 In one sentence:

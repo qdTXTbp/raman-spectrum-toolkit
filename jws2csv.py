@@ -4679,7 +4679,11 @@ def format_eta(seconds):
 
 
 def format_mb(nbytes):
-    return "%.1f MB" % (float(nbytes) / 1048576.0)
+    """小于 1 MB 时按 KB 显示：结构库这种几 KB 的库用 MB 会一律显示成 0.0 MB。"""
+    n = float(nbytes or 0)
+    if n < 1048576.0:
+        return "%.0f KB" % (n / 1024.0) if n >= 1024 else "%d B" % int(n)
+    return "%.1f MB" % (n / 1048576.0)
 
 
 class DownloadMeter:
@@ -7017,6 +7021,8 @@ def _cli(args):
             if i + 1 < len(args) and not args[i + 1].startswith("-"):
                 struct_source_arg = args[i + 1]
                 i += 1
+        elif low == "--structure-reindex":
+            structure_import_arg = "--reindex"
         elif low in ("--structure-import", "--import-structure", "--structure-list"):
             if low == "--structure-list":
                 structure_import_arg = ""
@@ -7836,6 +7842,13 @@ def _cli(args):
             print(T("结构导入模块缺失（structure_import.py 没找到）。"))
             return 1
         structure_import.configure(data_root)
+        if structure_import_arg == "--reindex":
+            rep = structure_import.rebuild_index()
+            if not rep.get("ok"):
+                print(T("索引重建失败：结构目录不可写。"))
+                return 1
+            print(T("已重建结构索引：%d 个文件。") % rep.get("count", 0))
+            return 0
         if not structure_import_arg:
             st = structure_import.stats()
             if not st["count"]:
@@ -9523,13 +9536,8 @@ def _run_gui():
                 geo = state["geo"]
                 if not geo:
                     return
-                best = None
-                best_d = 1e9
-                for atom in geo["atoms"]:
-                    d = ((atom["x"] - event.x) ** 2 + (atom["y"] - event.y) ** 2) ** 0.5
-                    if d < max(atom["r"] * 1.3, 8) and d < best_d:
-                        best_d = d
-                        best = atom
+                # 抽到 structurelib.pick_atom：按"最靠前"挑，避免选中被挡住的原子
+                best = structurelib.pick_atom(geo["atoms"], event.x, event.y)
                 if best is None:
                     return
                 if best["index"] in state["pick"]:
@@ -12922,7 +12930,7 @@ def _run_gui():
     app.mainloop()
 
 
-_MANUAL_VERSION = "2.6"
+_MANUAL_VERSION = "2.6.1"
 _MANUAL_TITLE = "拉曼光谱工具 · 使用说明书"
 _MANUAL_MARKER = "（说明书版本：%s）" % _MANUAL_VERSION
 _MANUAL_MARKER_EN = "(guide version: %s)" % _MANUAL_VERSION
@@ -13454,6 +13462,8 @@ ERR 叠加图 -> %s||ERR overlay -> %s
 网络请求失败（重试 %d 次）：%s||Network request failed (after %d retries): %s
 该站点启用了人机验证（HTTP 403），程序拿不到真实文件：%s。请用浏览器打开该页面下载文件，再用「导入结构文件」把它加入本地结构库。||The site is behind a human-verification check (HTTP 403), so the real file cannot be fetched: %s. Open the page in a browser, download the file, then add it to the local structure library via "Import structure file".
 结构导入模块缺失（structure_import.py 没找到）。||The structure import module is missing (structure_import.py not found).
+已重建结构索引：%d 个文件。||Structure index rebuilt: %d file(s).
+索引重建失败：结构目录不可写。||Rebuilding the index failed: the structure folder is not writable.
 本地结构库还是空的。||The local structure library is still empty.
 在浏览器里从 Mindat / RRUFF 下载 CIF，再用 --structure-import <文件或目录> 导入。||Download a CIF from Mindat / RRUFF in your browser, then import it with --structure-import <file-or-folder>.
 本地结构库：%d 个文件，共 %s||Local structure library: %d file(s), %s

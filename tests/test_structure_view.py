@@ -176,6 +176,39 @@ else:
               any("导出" in t for t in labels), [t for t in labels if "导出" in t][:3])
         check("底部有三视图按钮", any("三视图" in t for t in labels))
 
+        # 导出按钮要真的落盘（拦掉保存对话框，直接给路径）
+        _save_dir = tempfile.mkdtemp(prefix="rst_exp_")
+        _shots = {"current": os.path.join(_save_dir, "cur.png"),
+                  "three": os.path.join(_save_dir, "three.png")}
+        # filedialog 是在 _run_gui 内部 import 的，只能改模块对象本身
+        import tkinter.filedialog as _fd
+        _orig_ask = _fd.asksaveasfilename
+        _queue = [_shots["current"], _shots["three"]]
+        _fd.asksaveasfilename = lambda **kw: _queue.pop(0) if _queue else ""
+        try:
+            btns = [w for w in all_widgets(win) if w.winfo_class() == "TButton"]
+            cur_btn = [b for b in btns if "当前视角" in str(b.cget("text"))]
+            three_btn = [b for b in btns if "三视图" in str(b.cget("text"))]
+            check("有「导出当前视角」按钮", bool(cur_btn))
+            if cur_btn:
+                cur_btn[0].invoke()
+                for _ in range(3):
+                    app.update()
+                check("导出当前视角已落盘",
+                      os.path.isfile(_shots["current"])
+                      and os.path.getsize(_shots["current"]) > 10000,
+                      os.path.getsize(_shots["current"]) if os.path.exists(_shots["current"]) else 0)
+            if three_btn:
+                three_btn[0].invoke()
+                for _ in range(3):
+                    app.update()
+                check("导出三视图已落盘",
+                      os.path.isfile(_shots["three"])
+                      and os.path.getsize(_shots["three"]) > 10000,
+                      os.path.getsize(_shots["three"]) if os.path.exists(_shots["three"]) else 0)
+        finally:
+            _fd.asksaveasfilename = _orig_ask
+
         J.set_ui_lang("en", persist=False, apply_now=True)
         app.update()
         win2 = app.open_structure(cif=CIF_PATH)

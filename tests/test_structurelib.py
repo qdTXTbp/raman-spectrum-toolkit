@@ -248,6 +248,35 @@ else:
     check("深度序可用（无 NaN）", all(a["depth"] == a["depth"] for a in geo["atoms"]))
     check("球半径为正", all(a["r"] > 0 for a in geo["atoms"]))
 
+    print("=== 遮挡顺序与透视 ===")
+    _two = {"atoms": [
+        {"element": "O", "cart": (0., 0., -2.), "r": 0.66, "occ": 1.0,
+         "fx": 0, "fy": 0, "fz": 0, "label": "O1", "moment": None},
+        {"element": "Na", "cart": (0., 0., 2.), "r": 1.02, "occ": 1.0,
+         "fx": 0, "fy": 0, "fz": 0, "label": "Na1", "moment": None}],
+        "bonds": [], "cell_matrix": ((6, 0, 0), (0, 6, 0), (0, 0, 6)),
+        "sg_name": "", "it_number": None}
+    _g2 = S.render_structure(None, _two, return_geometry=True,
+                             opts={"width": 420, "height": 320, "yaw": 0., "pitch": 0.})
+    check("远处的原子先画（近的盖住远的）", _g2["draw_order"] == [1, 0], _g2["draw_order"])
+    _rn = [a for a in _g2["atoms"] if a["element"] == "Na"][0]["r"]
+    _ro = [a for a in _g2["atoms"] if a["element"] == "O"][0]["r"]
+    check("近处原子按透视放大（半径也乘透视因子）", _ro / 0.66 > _rn / 1.02,
+          "O %.2f Na %.2f" % (_ro, _rn))
+
+    # 点选要落在"看得见的那颗"上
+    _geo = [{"index": 1, "element": "Na", "x": 100, "y": 100, "r": 20, "depth": -2.0},
+            {"index": 0, "element": "O", "x": 100, "y": 100, "r": 18, "depth": 2.0}]
+    check("点选命中前排原子", S.pick_atom(_geo, 100, 100)["element"] == "O")
+    check("点空白返回 None", S.pick_atom(_geo, 400, 400) is None)
+
+    _gi = S.render_structure(None, m_quartz, return_geometry=True,
+                             opts={"width": 600, "height": 480})
+    check("geometry.index 覆盖所有原子",
+          sorted(a["index"] for a in _gi["atoms"]) == list(range(len(m_quartz["atoms"]))))
+    check("geometry.index 的元素对得上",
+          all(m_quartz["atoms"][a["index"]]["element"] == a["element"] for a in _gi["atoms"]))
+
     print("=== 四种显示样式 ===")
     _styles = {}
     for _style in ("ball", "poly", "spacefill", "wire"):
@@ -260,6 +289,29 @@ else:
     check("空间填充：视半径明显更大",
           max(_styles["spacefill"]) > max(_styles["ball"]) * 1.5,
           "%.2f vs %.2f" % (max(_styles["spacefill"]), max(_styles["ball"])))
+    # 多面体顶点落在周期像上时，那些原子必须补画，否则顶点悬空（实测 21%）
+    _tiny = {"atoms": [
+        {"element": "Si", "cart": (0., 0., 0.), "r": 1.11, "occ": 1.0,
+         "fx": 0, "fy": 0, "fz": 0, "label": "Si1", "moment": None},
+        {"element": "O", "cart": (1., 0., 0.), "r": 0.66, "occ": 1.0,
+         "fx": 0, "fy": 0, "fz": 0, "label": "O1", "moment": None},
+        {"element": "O", "cart": (0., 1., 0.), "r": 0.66, "occ": 1.0,
+         "fx": 0, "fy": 0, "fz": 0, "label": "O2", "moment": None},
+        {"element": "O", "cart": (0., 0., 1.), "r": 0.66, "occ": 1.0,
+         "fx": 0, "fy": 0, "fz": 0, "label": "O3", "moment": None}],
+        "bonds": [{"i": 0, "j": 1, "d": 1.0, "shift": (0, 0, 0)},
+                  {"i": 0, "j": 2, "d": 1.0, "shift": (0, 0, 0)},
+                  {"i": 0, "j": 3, "d": 1.0, "shift": (0, 0, 0)},
+                  {"i": 0, "j": 1, "d": 1.0, "shift": (1, 0, 0), "image": True}],
+        "cell_matrix": ((4, 0, 0), (0, 4, 0), (0, 0, 4)), "sg_name": "", "it_number": None}
+    _tp = S.polyhedra(_tiny)
+    check("跨像键也算进配位", _tp and _tp[0]["cn"] == 4,
+          _tp[0]["cn"] if _tp else None)
+    _tg = S.render_structure(None, _tiny, return_geometry=True,
+                             opts={"width": 420, "height": 320, "style": "poly"})
+    _extra = [a for a in _tg["atoms"] if a["index"] < 0]
+    check("多面体视图补画周期像顶点原子", len(_extra) == 1, len(_extra))
+
     _polys = S.polyhedra(m_quartz)
     check("石英能算出 3 个 SiO4 四面体", len(_polys) == 3, len(_polys))
     check("每个四面体 4 个三角面",
@@ -456,7 +508,9 @@ if S._HAVE_PIL:
 print("=== 文档 ===")
 import jws2csv as J   # noqa: E402  （只为了核对说明书章节）
 
-check("说明书版本已升到 2.6", J._MANUAL_VERSION == "2.6", J._MANUAL_VERSION)
+check("说明书版本 ≥ 2.6（跟着代码走）",
+      tuple(int(x) for x in J._MANUAL_VERSION.split(".")[:2]) >= (2, 6),
+      J._MANUAL_VERSION)
 for _lang, _keys in (("zh", ("晶体结构视图", "衍射与几何", "体数据与形貌")),
                      ("en", ("Crystal structure view", "Diffraction and geometry",
                              "Volumetric data"))):

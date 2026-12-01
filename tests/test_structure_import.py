@@ -170,6 +170,44 @@ check("按前缀定位", S.resolve("Zirc", dest=dest) is not None)
 check("按 RRUFFID 定位", S.resolve(None, "Quartz", dest=dest) is not None)
 check("查不到返回 None", S.resolve("Nonexistent", dest=dest) is None)
 
+print("=== 索引修复与容错 ===")
+# AMCSD 的块名普遍是 data_global：矿物名必须优先取 _chemical_name_mineral，
+# 否则索引里全是 global，按矿物名定位失效（v2.6 实测踩到）。
+GLOBAL_CIF = """data_global
+_chemical_name_mineral 'Cordierite'
+_cell_length_a 17.08
+_cell_length_b 9.73
+_cell_length_c 9.35
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M 'C c c m'
+_symmetry_Int_Tables_number 66
+"""
+g_info = S.parse_header(GLOBAL_CIF)
+check("data_global 不再抢占矿物名", g_info["mineral"] == "Cordierite", g_info["mineral"])
+check("没有矿物名时 data_ 块名兜底（不含 global）",
+      S.parse_header("data_global\n_cell_length_a 5\n")["mineral"] == "")
+
+fix_dest = os.path.join(tmp_root, "fix")
+os.makedirs(fix_dest, exist_ok=True)
+S.import_text(GLOBAL_CIF, "堇青石_Low_Cordierite_AMCSD149", dest=fix_dest)
+check("文件名里带矿物名时可定位",
+      (S.resolve("Cordierite", dest=fix_dest) or "").endswith(".cif"),
+      S.resolve("Cordierite", dest=fix_dest))
+rep = S.rebuild_index(dest=fix_dest)
+check("重建索引成功", rep.get("ok") and rep.get("count", 0) >= 1, rep)
+check("重建后索引里是矿物名", any(r.get("mineral") == "Cordierite"
+                              for r in S.index_rows(dest=fix_dest)),
+      [r.get("mineral") for r in S.index_rows(dest=fix_dest)])
+
+# configure 传路径也要生效（早先只认函数，传字符串会静默退回默认目录）
+path_root = os.path.join(tmp_root, "as_path")
+S.configure(path_root)
+check("configure 接受路径字符串", S.data_root() == path_root, S.data_root())
+S.configure(lambda: tmp_root)
+check("configure 也接受函数", S.data_root() == tmp_root, S.data_root())
+
 print("=== 目录与统计 ===")
 S.configure(lambda: tmp_root)
 check("数据根可被注入", S.structure_dir() == os.path.join(tmp_root, "晶体结构"))

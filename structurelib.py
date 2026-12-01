@@ -729,17 +729,23 @@ def polyhedra(model, max_cn=8):
                 base[1] + m[0][1] * s[0] + m[1][1] * s[1] + m[2][1] * s[2],
                 base[2] + m[0][2] * s[0] + m[1][2] * s[1] + m[2][2] * s[2])
 
+    # 邻居既记位置也记"是不是周期像"：多面体顶点落在周期像上时，
+    # 那个位置本来是没画原子的，渲染层要把它补画出来，否则顶点悬空。
     neighbours = {i: [] for i in range(len(atoms))}
     for bond in model["bonds"]:
         shift = bond.get("shift") or (0, 0, 0)
-        neighbours[bond["i"]].append(shifted(bond["j"], shift))
-        neighbours[bond["j"]].append(shifted(bond["i"], (-shift[0], -shift[1], -shift[2])))
+        opposite = (-shift[0], -shift[1], -shift[2])
+        neighbours[bond["i"]].append(
+            (shifted(bond["j"], shift), bond["j"], bool(bond.get("image"))))
+        neighbours[bond["j"]].append(
+            (shifted(bond["i"], opposite), bond["i"], bool(bond.get("image"))))
 
     out = []
     for index, atom in enumerate(atoms):
         if atom["element"] in ANIONS:
             continue
-        pts = neighbours[index]
+        entries = neighbours[index]
+        pts = [e[0] for e in entries]
         if not (3 <= len(pts) <= max_cn):
             continue
         centre = atom["cart"]
@@ -779,8 +785,39 @@ def polyhedra(model, max_cn=8):
                     faces.append((a, b, c))
         if faces:
             out.append({"index": index, "element": atom["element"], "faces": faces,
-                        "cn": len(pts)})
+                        "cn": len(pts),
+                        "neighbours": [{"pos": e[0], "index": e[1], "image": e[2],
+                                        "element": atoms[e[1]]["element"]}
+                                       for e in entries]})
     return out
+
+
+def pick_atom(geo_atoms, x, y, slack=1.3):
+    """鼠标点选命中的原子：**取最靠前的那个**，不是二维距离最近的。
+
+    以前对话框直接按"离点击点最近"挑，被前面的球挡住的原子也会被选中——
+    视觉上明明点的是前排的球。这里先看点击是否落在球内（按投影半径），
+    落在多个球里就取 depth 最大（最靠前，见 render_structure 的深度约定）；
+    都没落进去时，才退化为"附近最近的原子"。
+    """
+    if not geo_atoms:
+        return None
+    inside = []
+    for atom in geo_atoms:
+        dx = atom["x"] - x
+        dy = atom["y"] - y
+        if dx * dx + dy * dy <= (atom["r"] * 1.05) ** 2:
+            inside.append(atom)
+    if inside:
+        return max(inside, key=lambda a: (a.get("depth", 0.0), a["r"]))
+    best, best_d = None, float("inf")
+    for atom in geo_atoms:
+        d = math.hypot(atom["x"] - x, atom["y"] - y)
+        if d <= max(atom["r"] * slack, 8.0):
+            if d < best_d or (abs(d - best_d) < 1e-9 and best is not None
+                              and atom.get("depth", 0.0) > best.get("depth", 0.0)):
+                best, best_d = atom, d
+    return best
 
 
 def element_counts(model):
@@ -906,8 +943,15 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
                 m[0][1] * i + m[1][1] * j + m[2][1] * k,
                 m[0][2] * i + m[1][2] * j + m[2][2] * k)
                for i in (0, 1) for j in (0, 1) for k in (0, 1)]
+    # 多面体视图要显示边界原子（见下面的补画），包围盒也得把它们算进来，
+    # 否则补画的原子会被裁到画布外。
+    poly_shapes = polyhedra(model) if style == "poly" else []
     pts = [_rotate(a["cart"], yaw, pitch) for a in atoms]
     pts += [_rotate(c, yaw, pitch) for c in corners]
+    if poly_shapes:
+        for _shape in poly_shapes:
+            for _nb in _shape["neighbours"]:
+                pts.append(_rotate(_nb["pos"], yaw, pitch))
     # 以旋转后包围盒的中心为原点，否则晶胞从原点长出来、整幅图会偏到右上角
     mid_x = (max(p[0] for p in pts) + min(p[0] for p in pts)) / 2.0
     mid_y = (max(p[1] for p in pts) + min(p[1] for p in pts)) / 2.0
@@ -917,9 +961,15 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
     # 0.92：留一点边，别让球贴着框
     scale = (min(plot_w / (2.0 * span_x), plot_h / (2.0 * span_y)) * 0.92) * zoom
 
+    def persp_of(point):
+        """透视因子：z 越大越远、越小（负得越多）越近。半径与位置共用它。"""
+        if not perspective:
+            return 1.0
+        return 1.0 / (1.0 + _rotate(point, yaw, pitch)[2] / (2.4 * max_z))
+
     def project(point):
         x, y, z = _rotate(point, yaw, pitch)
-        persp = (1.0 / (1.0 + z / (2.4 * max_z))) if perspective else 1.0
+        persp = persp_of(point)
         return (cx + pan_x * scale_up + (x - mid_x) * scale * persp,
                 cy + pan_y * scale_up - (y - mid_y) * scale * persp, -z)
 
@@ -936,36 +986,49 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
             draw.line([scr[a][0], scr[a][1], scr[b][0], scr[b][1]],
                       fill=(90, 104, 126, 150), width=max(1, scale_up // 2 + 1))
 
-    # 键：按中点深度排序，先画远后画近
-    bond_list = []
+    # ---------------- 画家算法：键 / 多面体面 / 原子放进同一个列表排序 ----------------
+    # 深度约定：project 返回 depth = -z，**depth 越大越近**（透视除数越大越远，见 project）。
+    # 排序必须升序（远→近），最后一个画的才在最前面。v2.6 初版这几处写成了降序，
+    # 结果近处原子先画、远处原子盖在上面 —— 遮挡关系整个反了。
+    poly_faces = 0
+    items = []
+
     for bond in model["bonds"]:
         if bond.get("image"):
             continue                     # 跨周期像的键只进统计，不画（见 build_model 注释）
         sa = project(atoms[bond["i"]]["cart"])
         sb = project(atoms[bond["j"]]["cart"])
-        bond_list.append(((sa[2] + sb[2]) * 0.5, sa, sb, atoms[bond["i"]], atoms[bond["j"]]))
-    bond_list.sort(key=lambda item: -item[0])
-    for _depth, sa, sb, a1, a2 in bond_list:
-        mid = ((sa[0] + sb[0]) * 0.5, (sa[1] + sb[1]) * 0.5)
-        w = max(2, int(2.6 * scale_up))
-        draw.line([sa[0], sa[1], mid[0], mid[1]],
-                  fill=element_color(a1["element"]) + (255,), width=w)
-        draw.line([mid[0], mid[1], sb[0], sb[1]],
-                  fill=element_color(a2["element"]) + (255,), width=w)
+        # 键要让给两端的原子：减一点深度，同深度时原子压在上面
+        items.append(((sa[2] + sb[2]) * 0.5 - 1e-3, 0,
+                      (sa, sb, atoms[bond["i"]], atoms[bond["j"]])))
 
-    # 配位多面体（style=poly）：先画半透明面，再画球，才有"包在原子外面"的层次
-    poly_faces = 0
     if style == "poly":
-        for shape in polyhedra(model):
+        # 先把"周期像上的顶点原子"补画出来：不补的话多面体顶点悬空，
+        # 和画面上的球对不上（实测 21% 的顶点属于这种）。
+        seen_pos = []
+        for shape in poly_shapes:
+            for nb in shape["neighbours"]:
+                if not nb["image"]:
+                    continue
+                pos = nb["pos"]
+                if any(abs(pos[0]-q[0]) < 1e-6 and abs(pos[1]-q[1]) < 1e-6
+                       and abs(pos[2]-q[2]) < 1e-6 for q in seen_pos):
+                    continue
+                seen_pos.append(pos)
+                sx, sy, depth = project(pos)
+                elem = nb["element"]
+                rad = max(1.2 * scale_up,
+                          element_radius(elem) * scale * 0.46 * persp_of(pos))
+                items.append((depth, 2, (sx, sy, rad,
+                                         {"element": elem, "occ": 1.0, "r": element_radius(elem)},
+                                         -1 - len(seen_pos))))
+        for shape in poly_shapes:
             for face in shape["faces"]:
                 scr3 = [project(p) for p in face]
-                color = element_color(shape["element"])
-                draw.polygon([(p[0], p[1]) for p in scr3],
-                             fill=color + (60,), outline=color + (150,))
+                depth = sum(p[2] for p in scr3) / 3.0 - 5e-4
+                items.append((depth, 1, (scr3, shape["element"])))
                 poly_faces += 1
 
-    # 原子：按深度从远到近
-    screen = []
     for index, atom in enumerate(atoms):
         sx, sy, depth = project(atom["cart"])
         if style == "spacefill":
@@ -974,24 +1037,44 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
             visual = atom["r"] * 0.22      # 线框：只留小点，靠键线看结构
         else:
             visual = atom["r"]
-        rad = max(1.2 * scale_up, visual * scale * 0.46)
-        screen.append((depth, index, sx, sy, rad, atom))
-    screen.sort(key=lambda item: -item[0])
-    for depth, index, sx, sy, rad, atom in screen:
-        color = element_color(atom["element"])
-        alpha = 255 if atom["occ"] >= 0.95 else 150
-        fade = max(0.45, min(1.0, (depth + max_z) / (2.0 * max_z)))
-        shade = tuple(int(c * fade) for c in color)
-        draw.ellipse([sx - rad, sy - rad, sx + rad, sy + rad],
-                     fill=shade + (alpha,), outline=(20, 24, 32, 120))
-        # 高光
-        hi = (min(255, int(shade[0] + (255 - shade[0]) * 0.55)),
-              min(255, int(shade[1] + (255 - shade[1]) * 0.55)),
-              min(255, int(shade[2] + (255 - shade[2]) * 0.55)))
-        rr = rad * 0.55
-        draw.ellipse([sx - rr - rad * 0.18, sy - rr - rad * 0.18,
-                      sx + rr - rad * 0.18, sy + rr - rad * 0.18],
-                     fill=hi + (150,))
+        # 半径也要乘透视因子：否则远近原子一样大，深度线索全丢
+        rad = max(1.2 * scale_up, visual * scale * 0.46 * persp_of(atom["cart"]))
+        items.append((depth, 2, (sx, sy, rad, atom, index)))
+
+    items.sort(key=lambda it: it[0])
+    atom_draws = []          # (depth, sx, sy, rad, atom, index) —— 供 geometry 回传
+    draw_order = []          # 原子索引的绘制顺序（远→近），供自测核对遮挡
+    for _depth, kind, payload in items:
+        if kind == 0:
+            sa, sb, a1, a2 = payload
+            mid = ((sa[0] + sb[0]) * 0.5, (sa[1] + sb[1]) * 0.5)
+            w = max(2, int(2.6 * scale_up))
+            draw.line([sa[0], sa[1], mid[0], mid[1]],
+                      fill=element_color(a1["element"]) + (255,), width=w)
+            draw.line([mid[0], mid[1], sb[0], sb[1]],
+                      fill=element_color(a2["element"]) + (255,), width=w)
+        elif kind == 1:
+            scr3, element = payload
+            color = element_color(element)
+            draw.polygon([(p[0], p[1]) for p in scr3],
+                         fill=color + (60,), outline=color + (150,))
+        else:
+            sx, sy, rad, atom, atom_index = payload
+            draw_order.append(atom_index)
+            atom_draws.append((_depth, sx, sy, rad, atom, atom_index))
+            color = element_color(atom["element"])
+            alpha = 255 if atom["occ"] >= 0.95 else 150
+            fade = max(0.45, min(1.0, (_depth + max_z) / (2.0 * max_z)))
+            shade = tuple(int(c * fade) for c in color)
+            draw.ellipse([sx - rad, sy - rad, sx + rad, sy + rad],
+                         fill=shade + (alpha,), outline=(20, 24, 32, 120))
+            hi = (min(255, int(shade[0] + (255 - shade[0]) * 0.55)),
+                  min(255, int(shade[1] + (255 - shade[1]) * 0.55)),
+                  min(255, int(shade[2] + (255 - shade[2]) * 0.55)))
+            rr = rad * 0.55
+            draw.ellipse([sx - rr - rad * 0.18, sy - rr - rad * 0.18,
+                          sx + rr - rad * 0.18, sy + rr - rad * 0.18],
+                         fill=hi + (150,))
 
     # ---------------- 文字层（降采样后再画，保证清晰；位置全在预留带里） ----------------
     img = img.resize((width, height), Image.LANCZOS)
@@ -1052,11 +1135,11 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
     if return_geometry:
         # 坐标按"最终画布"回传：超采样只是抗锯齿手段，调用方（对话框命中测试、
         # 报告排版）拿到的必须是 width×height 坐标系里的像素。
-        final = [{"index": item[1], "element": item[5]["element"],
-                  "x": item[2] / float(scale_up),
-                  "y": item[3] / float(scale_up),
-                  "r": item[4] / float(scale_up),
-                  "depth": item[0]} for item in screen]
+        final = [{"index": item[5], "element": item[4]["element"],
+                  "x": item[1] / float(scale_up),
+                  "y": item[2] / float(scale_up),
+                  "r": item[3] / float(scale_up),
+                  "depth": item[0]} for item in atom_draws]
         if final:
             model_box = (round(min(a["x"] - a["r"] for a in final)),
                          round(min(a["y"] - a["r"] for a in final)),
@@ -1073,6 +1156,7 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
             "height": height,
             "boxes": boxes,
             "model_box": model_box,
+            "draw_order": draw_order,
         }
 
     return path
@@ -1541,9 +1625,10 @@ def render_isosurface(path, surf, title="", opts=None, return_geometry=False):
         n = [t / nn for t in n]
         rot_n = _rotate(n, yaw, pitch)
         shade = max(0.18, abs(sum(rot_n[i] * light[i] for i in range(3))))
+        # 这里取的是原始 z（没有取负）：z 越大越远，所以降序才是"远的先画"
         depth = sum(_rotate(p, yaw, pitch)[2] for p in tri) / 3.0
         drawn.append((depth, tri, shade))
-    drawn.sort(key=lambda item: item[0])
+    drawn.sort(key=lambda item: -item[0])
     for depth, tri, shade in drawn:
         screen = [project(p) for p in tri]
         color = tuple(int(base[i] * (0.35 + 0.85 * shade)) for i in range(3))
@@ -1796,7 +1881,8 @@ def render_morphology(path, morph, title="", opts=None, return_geometry=False):
         poly = [project(v) for v in face["poly"]]
         depth = sum(p[2] for p in poly) / len(poly)
         drawn.append((depth, face, poly))
-    drawn.sort(key=lambda item: -item[0])          # 远的先画
+    # project 给的是 depth = -z（越大越近），所以升序才是"远的先画"
+    drawn.sort(key=lambda item: item[0])
     for depth, face, poly in drawn:
         color = forms[form_key(face["hkl"])]
         fade = max(0.45, min(1.0, 0.55 + 0.45 * (depth + span) / (2 * span or 1.0)))
