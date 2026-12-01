@@ -36,6 +36,8 @@
 | **多谱对照** | **瀑布图**（纵向错开，看有哪些峰）+ **多数据图叠加**（按 stacked spectra 排布：各条**上下错开、谱线分开**，每条一色带图例；**峰位跨谱合并，一个峰只画一条虚线、只标一个平均波数**；**先预览、左键加峰 / 右键删峰，确认后再导出**；横坐标取各条**交集**，可导出 PNG） |
 | **图例摆放** | **几条谱线就列几条**（不再只列前 12 条），放不下自动分列；图例画在**绘图区外面**（默认右侧留白），谱线再密也不遮挡；位置可选右侧留白 / 上方 / 下方 / 图内自由位置 / 不显示，也能在预览窗口里**按住图例直接拖**，位置记住、导出沿用 |
 | **批量与报告** | 整目录批处理 + 汇总表、自包含 HTML 分析报告（图片内嵌，可打印成 PDF） |
+| **晶体结构**（v2.6） | CIF/INS/POSCAR/PDB → 三维球棍/多面体模型，**拖动旋转、滚轮缩放、中键平移**，点两个原子量键长，导出当前视角与**三视图**；标题/图例位置可编辑且**永不遮挡结构**；在线检索 COD / AMCSD / RRUFF 并一键入库 |
+| **衍射与体数据**（v2.6） | 由结构算**模拟粉末 XRD**（峰位对标文献）、多面体体积与畸变、CUBE/XSF 体数据的切片与等值面、BDF/Wulff 晶体形貌、磁矩箭头 |
 
 <table>
 <tr>
@@ -170,6 +172,35 @@ RRUFF 官网在国外，**主要瓶颈是这条跨境链路**（实测 ping 丢�
 如果实在慢，先下 `fair_oriented`（271 KB）练手，或者用浏览器在能直连的网络上下好 zip，
 再用【导入本地 zip…】。
 
+## 晶体结构 · 衍射 · 体数据（v2.6 新增）
+
+这些功能是**自研实现**，不打包、不修改任何第三方晶体学软件（VESTA 的许可禁止再分发它自己的文件）。
+渲染只用 Pillow，不引入 numpy / matplotlib，所以 exe 体积与启动速度不受影响。
+
+| 能力 | 说明 |
+| --- | --- |
+| 结构读入 | CIF / INS / POSCAR / PDB；对称展开用内置的 230 个空间群操作表（多原点设置会自动挑没有重复原子的那一套） |
+| 显示 | 球棍 / 配位多面体 / 空间填充 / 线框；元素配色与中文名；无序位点按占位度取主导物种并保留其余信息 |
+| 交互 | 左键拖动旋转、滚轮缩放（0.25–6×）、中键或 Shift+左键平移、双击复位；【沿 a/b/c 轴】一键正交 |
+| 测量 | 点两个原子出键长；配位数、多面体体积、Baur 畸变指数、键长方差 |
+| 导出 | 当前视角（1600×1200）与三视图（a/b/c 正交投影拼一张，自动标注横纵轴） |
+| 版面 | **先给文字留位、再把结构塞进剩余区域**，所以标题/图例/信息行在任何视角下都压不到原子 |
+| 模拟 XRD | 结构因子 + Lorentz-偏振 + 多重度 + Debye-Waller + 伪 Voigt；石英 26.64°、方解石 29.40°（Cu Kα）与文献一致。**相对强度，用于峰位交叉验证，不是 Rietveld 精修** |
+| 体数据 | CUBE / XSF 的切片（填色+等值线+色标）与等值面；网格 >80³ 自动抽稀 |
+| 形貌 | BDF 读入 + Wulff 半空间求交；{100}→立方体、{111}→八面体、{100}+{111}→立方八面体、{100}+{110}→菱形十二面体 |
+| 在线检索 | COD（OPTIMADE 风格 REST）/ AMCSD / RRUFF，多候选 base URL 自动回退；镜像可在设置里指定（`struct_base_cod` 等） |
+
+命令行：
+
+```bash
+jws2csv.py --structure Cordierite.cif                 # 三维结构图
+jws2csv.py --xrd-sim Cordierite.cif --xrd-png xrd.png # 模拟粉末衍射
+jws2csv.py --structure Cordierite.cif --bdf faces.bdf --morph-png m.png
+jws2csv.py --volume density.cube --slice c,20 --slice-png s.png
+jws2csv.py --struct-search 石英                       # 在线检索
+jws2csv.py --struct-fetch cod:9005251                 # 下载入库
+```
+
 ## 中文 / 英文
 
 界面、日志、命令行输出、分析报告、图注与说明书都可切换：
@@ -187,6 +218,10 @@ RRUFF 官网在国外，**主要瓶颈是这条跨境链路**（实测 ping 丢�
 * **ROD, Raman Open Database**（[rod.ens-lyon.fr](https://rod.ens-lyon.fr)）—— 在线拉曼参考谱检索。
 * `.jws` 二进制结构参考开源项目 `jasco_jws_reader` / `jasco-jws-converter` 的 DataInfo 说明；
   本工具的数值解析已与参考实现逐点比对一致。
+* **spglib**（BSD-3）—— 空间群对称操作表由它从国际晶体学表的 Hall 设置导出（`assets/make_structure_data.py` 可复现）。
+* **periodictable** —— 原子散射因子 f0(sinθ/λ) 采样表的取值来源（仅在生成期使用，运行时不依赖）。
+* **COD / AMCSD / RRUFF** —— 在线结构检索的数据库；本工具只做客户端，不镜像、不再分发其数据文件。
+* 元素共价半径取 **Cordero 2008** 的通行值；原子配色参考 CPK 习惯。
 
 ## 许可
 
@@ -332,6 +367,38 @@ Bandwidth cannot be fixed, so everything obtainable from the code side is now ta
 
 If it really is too slow, start with `fair_oriented` (271 KB), or download the zip with a browser on
 a well-connected network and use "Import local zip...".
+
+### Crystal structure, diffraction and volumetric data (new in v2.6)
+
+Everything here is implemented in this repository: no third-party crystallography
+binary is bundled or modified (VESTA's licence forbids redistributing its own
+files). Rendering uses Pillow only, so the exe size and start-up time are
+unaffected.
+
+* **Reading** CIF / INS / POSCAR / PDB, with symmetry expansion from a built-in
+  table of all 230 space groups (for groups with two origins the tool picks the
+  setting that does not produce overlapping atoms).
+* **Views** ball-and-stick, coordination polyhedra, space-filling, wireframe;
+  element colours and Chinese names; disordered sites keep the dominant species
+  and record the alternatives.
+* **Interaction** drag to rotate, wheel to zoom (0.25-6x), middle button or
+  Shift+drag to pan, double-click to reset, one-click orthographic views along
+  a / b / c.
+* **Measurement** click two atoms for a bond length; coordination numbers,
+  polyhedral volumes, Baur distortion index and bond-length variance.
+* **Export** current view at 1600x1200, or three orthographic views in one
+  figure with the horizontal/vertical axes labelled automatically.
+* **Layout** text bands are reserved first and the structure is fitted into what
+  remains, so titles, legends and info lines can never cover the atoms.
+* **Simulated XRD** structure factor + Lorentz-polarisation + multiplicity +
+  Debye-Waller + pseudo-Voigt; quartz 26.64 deg and calcite 29.40 deg for Cu Ka
+  match the literature. Relative intensities for peak-position cross-checking,
+  not a Rietveld refinement.
+* **Volumetric data** CUBE / XSF slices (colour fill, contours, colour bar) and
+  isosurfaces; grids above 80^3 are decimated automatically.
+* **Morphology** BDF input and Wulff construction by half-space intersection.
+* **Online search** COD / AMCSD / RUFF with several candidate base URLs and
+  automatic fallback; a mirror can be set via `struct_base_cod` and friends.
 
 ### Credits
 

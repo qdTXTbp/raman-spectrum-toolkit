@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """把当前源码 + 绿色版压缩包发布到 GitHub 仓库。
 
 用法：
@@ -43,17 +43,20 @@ TOPICS = ["raman-spectroscopy", "raman", "spectroscopy", "spectrum-converter", "
 
 FILES = [
     ".gitignore", "README.md", "LICENSE", "CHANGELOG.md", "jws2csv.py",
+    "structurelib.py", "structure_data.py", "structure_import.py", "structure_db.py",
     "使用说明.txt", "User_Guide.txt", "启动拉曼光谱工具.bat",
     "assets/icon.png", "assets/icon.ico", "assets/icon_64.b64",
     "assets/make_icon.py", "assets/embed_icon.py",
     "assets/make_readme_images.py", "assets/make_release.py",
-    "assets/publish_github.py",
+    "assets/publish_github.py", "assets/make_structure_data.py",
     "docs/example_spectrum.png", "docs/example_pairing.png", "docs/example_overlay.png",
     "tests/test_i18n_kernel.py", "tests/test_ui_english.py",
     "tests/test_output_english.py", "tests/test_cli_english.py",
     "tests/test_dialog_layout.py", "tests/test_overlay_dash.py",
     "tests/test_overlay_preview.py", "tests/test_batch_pair_identify.py",
     "tests/test_download_engine.py", "tests/test_legend_layout.py",
+    "tests/test_structurelib.py", "tests/test_structure_import.py",
+    "tests/test_structure_view.py", "tests/test_structure_db.py",
 ]
 
 TOK = None

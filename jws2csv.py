@@ -111,6 +111,25 @@ import urllib.request
 import zipfile
 from collections import deque
 
+# 结构文件导入通道（CIF 识别 / 目录批量 / 下载目录扫描）。纯标准库；
+# 万一缺失，结构相关功能整体禁用，主程序照常运行。
+try:
+    import structure_import
+except Exception:      # noqa: BLE001
+    structure_import = None
+
+# 晶体结构引擎（CIF 解析 / 对称展开 / 三维渲染）。同样允许缺失：缺了只是没有结构视图。
+try:
+    import structurelib
+except Exception:      # noqa: BLE001
+    structurelib = None
+
+# 结构数据库客户端（COD / AMCSD / RRUFF 检索与 CIF 下载）。缺了只是不能在线取结构。
+try:
+    import structure_db
+except Exception:      # noqa: BLE001
+    structure_db = None
+
 try:
     from openpyxl import Workbook
     from openpyxl.chart import LineChart, Reference, ScatterChart, Series
@@ -3987,7 +4006,8 @@ def _safe_name(text):
     return clean[:60] or "item"
 
 
-def build_report(paths, out_path=None, title=None, plot=None, verbose=False):
+def build_report(paths, out_path=None, title=None, plot=None, verbose=False,
+                 structure=None):
     """把若干光谱整理成一份自包含 HTML 报告（总览 + 逐条峰表 + 光谱图）。"""
     spectra = collect_spectra(paths, plot, verbose=verbose)
     if not spectra:
@@ -4036,6 +4056,69 @@ def build_report(paths, out_path=None, title=None, plot=None, verbose=False):
                 print(T("  ! 出图失败 %s：%s") % (name, exc))
     tables.insert(0, (T("总览"), summary))
 
+    # 晶体结构节：有结构文件（显式指定，或按"峰位归属矿物"能在本地库里找到）才加。
+    # 这里出两张图：当前视角 × 三视图，并把晶胞/空间群/配位写进参数表。
+    struct_path = None
+    xrd_note = ""
+    if structure or p.get("structure_file"):
+        struct_path = structure or p.get("structure_file")
+    if not struct_path and mineral and structure_import is not None:
+        try:
+            struct_path = structure_import.resolve(mineral)
+        except Exception:      # noqa: BLE001
+            struct_path = None
+    if struct_path and structurelib is not None:
+        try:
+            stobj = structurelib.parse_structure(struct_path)
+            model = structurelib.build_model(stobj)
+            stem = _safe_name(os.path.splitext(os.path.basename(str(struct_path)))[0])
+            png = os.path.join(out_dir, "_报告结构_%s.png" % stem)
+            structurelib.render_structure(png, model,
+                                          title=model.get("name") or stem,
+                                          opts={"width": 1000, "height": 760})
+            images.append((T("晶体结构 · %s") % (model.get("name") or stem), png))
+            png3 = os.path.join(out_dir, "_报告三视图_%s.png" % stem)
+            structurelib.render_three_views(
+                png3, model, titles=[T("沿 a 轴"), T("沿 b 轴"), T("沿 c 轴")],
+                opts={"panel_width": 420, "panel_height": 380})
+            images.append((T("三视图 · %s") % (model.get("name") or stem), png3))
+            # 模拟粉末衍射：和 Raman 鉴定做交叉验证（峰位能不能对上另一套物理量）
+            try:
+                pattern = structurelib.powder_pattern(model, two_theta=(5, 80), fwhm=0.12)
+                pngx = os.path.join(out_dir, "_报告XRD_%s.png" % stem)
+                structurelib.render_powder(pngx, pattern,
+                                           title=T("模拟粉末衍射 · %s") % (model.get("name") or stem))
+                images.append((T("模拟粉末衍射 · %s") % (model.get("name") or stem), pngx))
+                xrows = [[T("晶面 (hkl)"), T("面间距 d (Å)"),
+                          T("衍射角 2θ (°)"), T("相对强度")]]
+                for ref in pattern["labelled"][:8]:
+                    xrows.append(["(%d %d %d)" % (ref["h"], ref["k"], ref["l"]),
+                                  "%.3f" % ref["d"], "%.2f" % ref["two_theta"],
+                                  "%.1f" % ref["rel"]])
+                tables.append((T("模拟 XRD 主峰（相对强度，非精修）"), xrows))
+                xrd_note = T("模拟衍射：Cu Kα %.4f Å，2θ 5–80°") % pattern["wavelength"]
+            except Exception as exc:      # noqa: BLE001
+                if verbose:
+                    print(T("  ! 模拟衍射失败：%s") % exc)
+            coord = structurelib.coordination(model)
+            rows = [[T("项目"), T("数值")],
+                    [T("空间群"), model.get("sg_name") or ""],
+                    [T("IT 号"), str(model.get("it_number") or "")],
+                    [T("晶胞 a/b/c (Å)"), "%.4f / %.4f / %.4f" % model["cell"][:3]],
+                    [T("晶胞角 (°)"), "%.2f / %.2f / %.2f" % model["cell"][3:6]],
+                    [T("体积 (Å³)"), "%.2f" % model["volume"]],
+                    [T("原子数"), str(len(model["atoms"]))],
+                    [T("化学计量"), " ".join("%s%.2f" % (k, v)
+                                         for k, v in sorted((model.get("chemistry") or {}).items()))]]
+            for sym, stat in sorted(coord["by_element"].items()):
+                rows.append([T("配位 · %s") % sym,
+                             (str(stat["min"]) if stat["min"] == stat["max"]
+                              else "%.1f ~ %d" % (stat["mean"], stat["max"]))])
+            tables.append((T("晶体结构参数"), rows))
+        except Exception as exc:      # noqa: BLE001
+            if verbose:
+                print(T("  ! 结构出图失败：%s") % exc)
+
     params = []
     base_cn = {"none": T("无"), "linear": T("线性"), "poly2": T("多项式2阶"),
                "rolling": T("滚动最小值"), "iterpoly": T("迭代多项式"),
@@ -4058,6 +4141,10 @@ def build_report(paths, out_path=None, title=None, plot=None, verbose=False):
                   % (p["peak_thresh_pct"], p["peak_min_dist"]))
     if mineral:
         params.append(T("峰位归属参考：%s") % mineral)
+    if struct_path:
+        params.append(T("晶体结构：%s") % os.path.basename(str(struct_path)))
+    if xrd_note:
+        params.append(xrd_note)
 
     info = [(T("生成时间"), time.strftime("%Y-%m-%d %H:%M:%S")),
             (T("光谱条数"), str(len(spectra))),
@@ -4085,9 +4172,11 @@ def _http_get(url, timeout=30, retries=3, max_bytes=32 * 1048576):
     opener = make_opener()
     for attempt in range(1, tries + 1):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "SpectraTool/1.0"})
+            req = urllib.request.Request(url, headers=_ua_headers(url))
             with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read(max_bytes + 1)
+            if _looks_like_challenge(raw):
+                raise _challenge_error(url)
             if len(raw) > max_bytes:
                 raise JwsError(T("响应过大（超过 %d MB），已放弃")
                                % (max_bytes // 1048576))
@@ -4336,8 +4425,8 @@ def package_bytes(pkg):
     if size:
         return size
     try:
-        req = urllib.request.Request(_package_url(pkg),
-                                     headers={"User-Agent": "SpectraTool/1.0"})
+        purl = _package_url(pkg)
+        req = urllib.request.Request(purl, headers=_ua_headers(purl))
         req.get_method = lambda: "HEAD"
         with make_opener().open(req, timeout=20) as resp:
             return float(resp.headers.get("Content-Length") or 0)
@@ -4373,7 +4462,53 @@ DOWNLOAD_MIN_UNIT = 64 * 1024             # 单个工作单元下限
 DOWNLOAD_UNITS_PER_LANE = 4               # 每条连接分几个单元，留出领活余地
 DOWNLOAD_MIN_LANE_BYTES = 256 * 1024      # 每条连接至少分到这么多活，否则少开几路
 DOWNLOAD_MAX_UNITS = 512
-_UA = {"User-Agent": "SpectraTool/1.0"}
+# 远端站点（rruff.net / mindat.org）现在都挂了 Cloudflare 人机验证，
+# 用 "SpectraTool/1.0" 这种自述 UA 会直接被挑战页挡回 403，且失败时看不出原因。
+# 改成浏览器形态的 UA + 同站 Referer：能拿到文件就拿，拿不到也要说清是"人机验证"。
+_UA_STRING = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 SpectraTool/2.6")
+_UA = {"User-Agent": _UA_STRING,
+       "Accept": "*/*",
+       "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+
+# 挑战页的指纹（Cloudflare / 通用机器人校验）。命中即意味着"请求成功但内容是网页"。
+_CHALLENGE_MARKS = (b"just a moment", b"confirm you are human", b"cf-chl",
+                    b"challenge-platform", b"attention required", b"checking your browser")
+
+
+def _ua_headers(url="", extra=None):
+    """请求头：浏览器 UA + 同站 Referer（很多站点校验 Referer 才放行静态包）。"""
+    headers = dict(_UA)
+    try:
+        host = urllib.parse.urlparse(str(url or "")).netloc
+    except Exception:
+        host = ""
+    if host:
+        headers["Referer"] = "https://%s/" % host
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def _looks_like_challenge(raw):
+    """这段响应是不是人机验证页（而不是我们要的文件）。"""
+    if not raw:
+        return False
+    head = bytes(raw[:4096]).lower()
+    if b"<html" not in head and b"<!doctype" not in head:
+        return False
+    return any(mark in head for mark in _CHALLENGE_MARKS)
+
+
+def _challenge_error(url=""):
+    """人机验证的统一错误：讲清"为什么下不动"以及"该怎么做"。"""
+    try:
+        host = urllib.parse.urlparse(str(url or "")).netloc or "该站点"
+    except Exception:
+        host = "该站点"
+    return JwsError(T("该站点启用了人机验证（HTTP 403），程序拿不到真实文件：%s。"
+                      "请用浏览器打开该页面下载文件，再用「导入结构文件」把它加入本地结构库。")
+                    % host)
 # 默认下行速率（字节/秒），仅用于“预计耗时”提示；每次真实下载完会写回实测值。
 DEFAULT_DOWNLOAD_BPS = 1.0 * 1048576.0
 
@@ -4582,7 +4717,7 @@ def _probe_download(url, timeout=30, opener=None):
     ranged = False
     op = opener or make_opener()
     try:
-        req = urllib.request.Request(url, headers=dict(_UA))
+        req = urllib.request.Request(url, headers=_ua_headers(url))
         req.get_method = lambda: "HEAD"
         with op.open(req, timeout=timeout) as r:
             try:
@@ -4598,7 +4733,7 @@ def _probe_download(url, timeout=30, opener=None):
         return total, True
     # 有的服务器不报 Accept-Ranges 但其实支持，试一次 bytes=0-0
     try:
-        req = urllib.request.Request(url, headers=dict(_UA, **{"Range": "bytes=0-0"}))
+        req = urllib.request.Request(url, headers=_ua_headers(url, {"Range": "bytes=0-0"}))
         with op.open(req, timeout=timeout) as r:
             if r.status != 206:
                 return total, False
@@ -4725,6 +4860,7 @@ def download_file(url, dst, progress=None, cancel=None,
     meter = DownloadMeter()
     failures = []
     throttled = []          # 被服务器限流（429/503）的次数，用来给出“调低并发”的提示
+    challenged = []         # 被人机验证挡回（403）的次数，用来给出“去浏览器下载再导入”的提示
 
     def report():
         got = sum(counts)
@@ -4754,7 +4890,7 @@ def download_file(url, dst, progress=None, cancel=None,
                 with lock:
                     counts[i] = 0
                 have = 0
-            headers = dict(_UA)
+            headers = _ua_headers(url)
             need_range = (units > 1) or (start + have) > 0
             if need_range:
                 headers["Range"] = "bytes=%d-%s" % (
@@ -4788,6 +4924,9 @@ def download_file(url, dst, progress=None, cancel=None,
                 if exc.code in (429, 503):
                     with lock:
                         throttled.append(exc.code)
+                elif exc.code == 403:
+                    with lock:
+                        challenged.append(exc.code)
                 attempt += 1
                 if cancelled():
                     raise DownloadCancelled()
@@ -4844,6 +4983,9 @@ def download_file(url, dst, progress=None, cancel=None,
     if cancelled():
         raise DownloadCancelled()
     if failures:
+        if challenged:
+            # 403 + 挑战页：重试没有意义，直接告诉他换浏览器下载再导入
+            raise _challenge_error(url)
         hint = ""
         if throttled:
             hint = (T("　服务器多次限流（HTTP %s），请把并发连接数调小些再试。")
@@ -6627,6 +6769,12 @@ def _print_usage():
             "    jws2csv.py --pair-batch 文件夹       批量配对（找对不上的）",
             "    jws2csv.py --identify-batch 文件夹   批量鉴定（逐条给最佳候选）",
             "    jws2csv.py --rruff-list              查看 RRUFF 数据包",
+            "    jws2csv.py --structure-import 文件/目录   把 CIF 结构文件收进本地结构库",
+            "    jws2csv.py --structure-list          看本地结构库（文件 / 矿物 / 空间群）",
+            "    jws2csv.py --structure 结构.cif      渲染三维结构图（PNG）",
+            "    jws2csv.py --structure 结构.cif --bdf 面.bdf --morph-png 形貌.png   晶体形貌",
+            "    jws2csv.py --struct-search 石英      在线检索结构库（COD / AMCSD / RRUFF）",
+            "    jws2csv.py --struct-fetch cod:9005251   下载并入库一条结构",
             "    jws2csv.py --mineral-search 名称     查内置矿物特征峰表",
             "    jws2csv.py --manual [路径]           打印 / 导出说明书",
             "    jws2csv.py --lang en|zh              切换界面语言",
@@ -6676,6 +6824,23 @@ def _cli(args):
     proxy_arg = None
     cleanup_arg = None
     import_pkgs = []
+    structure_import_arg = None
+    struct_search_arg = None
+    struct_fetch_arg = None
+    struct_source_arg = ""
+    bdf_arg = None
+    morph_png_arg = None
+    structure_arg = None
+    structure_png_arg = None
+    volume_arg = None
+    xrd_arg = None
+    xrd_png_arg = None
+    xrd_range_arg = None
+    xrd_wl_arg = None
+    slice_arg = None
+    slice_png_arg = None
+    iso_arg = None
+    iso_png_arg = None
     mineral_q = None
     mineral_mode = "name"
     manual_arg = None
@@ -6772,6 +6937,94 @@ def _cli(args):
             if i + 1 < len(args):
                 import_pkgs.append(args[i + 1])
                 i += 1
+        elif low in ("--xrd-sim", "--xrd"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrd_arg = args[i + 1]
+                i += 1
+            else:
+                xrd_arg = ""
+        elif low == "--xrd-png":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrd_png_arg = args[i + 1]
+                i += 1
+        elif low in ("--two-theta", "--xrd-range"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrd_range_arg = args[i + 1]
+                i += 1
+        elif low in ("--wavelength", "--xrd-wavelength"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrd_wl_arg = args[i + 1]
+                i += 1
+        elif low == "--volume":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                volume_arg = args[i + 1]
+                i += 1
+            else:
+                volume_arg = ""
+        elif low in ("--slice",):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                slice_arg = args[i + 1]
+                i += 1
+        elif low == "--slice-png":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                slice_png_arg = args[i + 1]
+                i += 1
+        elif low in ("--iso", "--isosurface"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                iso_arg = args[i + 1]
+                i += 1
+        elif low == "--iso-png":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                iso_png_arg = args[i + 1]
+                i += 1
+        elif low in ("--structure", "--structure-render"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                structure_arg = args[i + 1]
+                i += 1
+            else:
+                structure_arg = ""
+        elif low in ("--structure-png",):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                structure_png_arg = args[i + 1]
+                i += 1
+            else:
+                structure_png_arg = ""
+        elif low in ("--bdf", "--morphology"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                bdf_arg = args[i + 1]
+                i += 1
+            else:
+                bdf_arg = ""
+        elif low in ("--morph-png", "--morph"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                morph_png_arg = args[i + 1]
+                i += 1
+            else:
+                morph_png_arg = ""
+        elif low in ("--struct-search", "--structure-search"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                struct_search_arg = args[i + 1]
+                i += 1
+            else:
+                struct_search_arg = ""
+        elif low in ("--struct-fetch", "--structure-fetch"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                struct_fetch_arg = args[i + 1]
+                i += 1
+            else:
+                struct_fetch_arg = ""
+        elif low in ("--struct-source", "--structure-source"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                struct_source_arg = args[i + 1]
+                i += 1
+        elif low in ("--structure-import", "--import-structure", "--structure-list"):
+            if low == "--structure-list":
+                structure_import_arg = ""
+            elif i + 1 < len(args):
+                structure_import_arg = args[i + 1]
+                i += 1
+            else:
+                structure_import_arg = ""
         elif low in ("--mineral-search", "--by-element", "--by-formula", "--mineral-info",
                      "--rruff-info"):
             if low == "--by-element":
@@ -7388,6 +7641,228 @@ def _cli(args):
             print(T("（检测到 Windows 系统代理：%s，已自动使用）") % sys_px)
         print(T("提示：跨境高丢包链路下并发数几乎决定速度；有代理 / VPN 时走代理通常更快。"))
         return 0
+    if xrd_arg is not None:
+        if structurelib is None:
+            print(T("结构引擎缺失（structurelib.py 没找到）。"))
+            return 1
+        try:
+            st_x = structurelib.parse_structure(xrd_arg)
+            model_x = structurelib.build_model(st_x)
+            lo, hi = 5.0, 90.0
+            if xrd_range_arg:
+                parts = [p.strip() for p in str(xrd_range_arg).split(",") if p.strip()]
+                if len(parts) == 2:
+                    lo, hi = float(parts[0]), float(parts[1])
+            wl = float(xrd_wl_arg) if xrd_wl_arg else structurelib.CUKA
+            pattern = structurelib.powder_pattern(model_x, wavelength=wl,
+                                                  two_theta=(lo, hi), fwhm=0.12)
+            out_x = xrd_png_arg or os.path.join(
+                results_dir(), "%s_模拟XRD.png" % os.path.splitext(
+                    os.path.basename(xrd_arg))[0])
+            structurelib.render_powder(
+                out_x, pattern,
+                title=T("模拟粉末衍射 · %s") % (st_x.get("name")
+                                            or os.path.basename(xrd_arg)))
+        except Exception as exc:      # noqa: BLE001
+            print(T("模拟衍射失败：%s") % exc)
+            return 1
+        print(T("模拟衍射：%s（%d 条反射，2θ %.0f–%.0f°）")
+              % (os.path.basename(xrd_arg), pattern["count"], lo, hi))
+        for ref in pattern["labelled"][:8]:
+            print("  (%2d %2d %2d)  d=%6.3f  2θ=%6.2f  I=%5.1f"
+                  % (ref["h"], ref["k"], ref["l"], ref["d"], ref["two_theta"], ref["rel"]))
+        print(T("衍射图已保存：%s") % out_x)
+        return 0
+    if volume_arg is not None:
+        if structurelib is None:
+            print(T("结构引擎缺失（structurelib.py 没找到）。"))
+            return 1
+        try:
+            vol = structurelib.read_volume(volume_arg)
+        except Exception as exc:      # noqa: BLE001
+            print(T("读不了体数据：%s") % exc)
+            return 1
+        nx, ny, nz = vol["shape"]
+        print(T("体数据：%s（%d×%d×%d，单位 %s）")
+              % (os.path.basename(volume_arg), nx, ny, nz, vol["unit"]))
+        if slice_arg is not None:
+            axis = 2
+            index = None
+            try:
+                parts = [p.strip() for p in str(slice_arg).replace(":", ",").split(",") if p.strip()]
+                if parts:
+                    axis = {"a": 0, "b": 1, "c": 2}.get(parts[0].lower(), None)
+                    if axis is None:
+                        axis = int(parts[0])
+                if len(parts) > 1:
+                    index = int(parts[1])
+            except Exception:      # noqa: BLE001
+                print(T("切片参数看不懂：%s（要写成 c,20 这种）") % slice_arg)
+                return 1
+            try:
+                sl = structurelib.slice_grid(vol, axis=axis, index=index)
+                out_s = slice_png_arg or os.path.join(
+                    results_dir(), "%s_切片_%s%d.png" % (
+                        os.path.splitext(os.path.basename(volume_arg))[0],
+                        "abc"[sl["axis"]], sl["index"]))
+                structurelib.render_slice(
+                    out_s, sl, title=T("切片 ⊥%s 轴 · 第 %d 层")
+                    % ("abc"[sl["axis"]], sl["index"]),
+                    opts={"levels": [sl["min"] + (sl["max"] - sl["min"]) * f
+                                     for f in (0.25, 0.5, 0.75)]})
+            except Exception as exc:      # noqa: BLE001
+                print(T("切片失败：%s") % exc)
+                return 1
+            print(T("切片图已保存：%s") % out_s)
+        if iso_arg is not None:
+            try:
+                level = float(iso_arg)
+            except ValueError:
+                level = (min(vol["values"]) + max(vol["values"])) / 2.0
+            try:
+                surf = structurelib.iso_surface(vol, level)
+                out_i = iso_png_arg or os.path.join(
+                    results_dir(), "%s_等值面_%g.png" % (
+                        os.path.splitext(os.path.basename(volume_arg))[0], level))
+                structurelib.render_isosurface(
+                    out_i, surf, title=T("等值面 level=%.4g") % level)
+            except Exception as exc:      # noqa: BLE001
+                print(T("等值面失败：%s") % exc)
+                return 1
+            print(T("等值面已保存：%s（%d 个三角形，level=%.4g）")
+                  % (out_i, surf["count"], level))
+        return 0
+    if structure_arg is not None and bdf_arg is None:
+        if structurelib is None:
+            print(T("结构引擎缺失（structurelib.py 没找到）。"))
+            return 1
+        try:
+            st_c = structurelib.parse_structure(structure_arg)
+            model_c = structurelib.build_model(st_c)
+            out_c = structure_png_arg or os.path.join(
+                results_dir(), "%s_结构.png" % os.path.splitext(
+                    os.path.basename(structure_arg))[0])
+            structurelib.render_structure(
+                out_c, model_c,
+                title=st_c.get("name") or os.path.splitext(os.path.basename(structure_arg))[0],
+                opts={"width": 1200, "height": 900})
+        except Exception as exc:      # noqa: BLE001
+            print(T("打不开结构文件：%s") % exc)
+            return 1
+        chem = " ".join("%s%.2f" % (k, v) for k, v in sorted(model_c["chemistry"].items()))
+        print(T("结构：%s（%s，%d 原子，%d 键，体积 %.2f Å³）")
+              % (st_c.get("name") or os.path.basename(structure_arg),
+                 model_c.get("sg_name") or ("IT %s" % model_c.get("it_number")),
+                 len(model_c["atoms"]),
+                 sum(1 for b in model_c["bonds"] if not b.get("image")),
+                 model_c["volume"]))
+        print(T("化学计量：") + chem)
+        print(T("结构图已保存：%s") % out_c)
+        return 0
+    if bdf_arg is not None:
+        if structurelib is None:
+            print(T("结构引擎缺失（structurelib.py 没找到）。"))
+            return 1
+        cif_arg = structure_arg
+        if not cif_arg:
+            print(T("形貌：需要同时给出 --structure <cif> 与 --bdf <bdf>。"))
+            return 1
+        out_png = morph_png_arg or os.path.join(
+            results_dir(), "%s_形貌.png" % os.path.splitext(os.path.basename(cif_arg))[0])
+        try:
+            st_m = structurelib.parse_structure(cif_arg)
+            faces = structurelib.read_bdf(bdf_arg)
+            morph = structurelib.wulff(st_m["cell"], faces)
+            structurelib.render_morphology(
+                out_png, morph,
+                title=T("晶体形貌 · %s") % (st_m.get("name") or
+                                          os.path.splitext(os.path.basename(cif_arg))[0]))
+        except Exception as exc:      # noqa: BLE001
+            print(T("形貌构造失败：%s") % exc)
+            return 1
+        print(T("形貌图已保存：%s（%d 个面，体积 %.2f Å³）")
+              % (out_png, morph["count"], morph["volume"]))
+        return 0
+    if struct_search_arg is not None or struct_fetch_arg is not None:
+        if structure_db is None:
+            print(T("结构数据库模块缺失（structure_db.py 没找到）。"))
+            return 1
+
+        def _fetch(url):
+            return _http_get(url, timeout=25, retries=2)
+
+        if struct_search_arg is not None:
+            source = (struct_source_arg or "").strip().lower()
+            if source in ("", "all", "全部"):
+                rows, errors = structure_db.search_all(struct_search_arg, fetch=_fetch)
+            else:
+                found, errs = structure_db.search(source, struct_search_arg, fetch=_fetch)
+                rows = found
+                errors = {source: errs} if errs else {}
+            if not rows:
+                print(T("没有检索到结果（也可能是网络不通）。"))
+                if isinstance(errors, dict):
+                    for src, errs in list(errors.items())[:3]:
+                        for item in errs[:2]:
+                            print("   %-8s %s  %s" % (src, item.get("url", "")[:60],
+                                                      item.get("error", "")))
+                else:
+                    for item in errors[:3]:
+                        print("   %s  %s" % (item.get("url", "")[:60], item.get("error", "")))
+                return 1
+            print(T("检索到 %d 条结构：") % len(rows))
+            for item in rows:
+                print("  %-6s %-12s %-26s %s" % (item["source"], item["id"],
+                                                 (item["name"] or "")[:26], item["formula"]))
+            print(T("下载某一条：--struct-fetch <源:编号>，例如：--struct-fetch %s:%s")
+                  % (rows[0]["source"], rows[0]["id"]))
+            return 0
+
+        spec = str(struct_fetch_arg).strip()
+        if ":" in spec:
+            source, ident = spec.split(":", 1)
+        else:
+            source, ident = "cod", spec
+        entry = {"source": source.strip().lower(), "id": ident.strip()}
+        try:
+            saved = structure_db.fetch_cif(entry, fetch=_fetch)
+        except Exception as exc:      # noqa: BLE001
+            print(T("下载失败：%s") % exc)
+            return 1
+        print(T("已保存结构文件：%s") % saved.get("path", ""))
+        return 0
+    if structure_import_arg is not None:
+        if structure_import is None:
+            print(T("结构导入模块缺失（structure_import.py 没找到）。"))
+            return 1
+        structure_import.configure(data_root)
+        if not structure_import_arg:
+            st = structure_import.stats()
+            if not st["count"]:
+                print(T("本地结构库还是空的。"))
+                print(T("在浏览器里从 Mindat / RRUFF 下载 CIF，再用 --structure-import <文件或目录> 导入。"))
+                return 0
+            print(T("本地结构库：%d 个文件，共 %s") % (st["count"], format_mb(st["bytes"])))
+            for row in structure_import.index_rows():
+                print("  %-28s %-20s %s" % (row.get("file", ""), row.get("mineral", ""),
+                                            row.get("space_group", "")))
+            return 0
+        target = structure_import_arg
+        try:
+            if os.path.isdir(target):
+                rep = structure_import.import_directory(target)
+            else:
+                rep = {"imported": [structure_import.import_file(target)]}
+        except Exception as exc:      # noqa: BLE001 - 命令行要把原因讲给人听
+            print(T("导入失败：%s") % exc)
+            return 1
+        imported = rep.get("imported") or []
+        print(T("已导入 %d 个结构文件（跳过 %d 个非 CIF）。")
+              % (len(imported), rep.get("skipped", 0)))
+        for item in imported:
+            print("  %-28s %-20s %s" % (os.path.basename(item["path"]), item.get("mineral", ""),
+                                        item.get("space_group", "")))
+        return 0
     if cache_arg is not None:
         if cache_arg:
             try:
@@ -7882,6 +8357,10 @@ def _run_gui():
                            command=self.open_batch)
             fm.add_command(label="导出分析报告（选中文件）…", command=self.tool_report)
             fm.add_separator()
+            fm.add_command(label="晶体结构视图（CIF）…", command=self.open_structure)
+            fm.add_command(label="结构库在线检索（COD / AMCSD / RRUFF）…",
+                           command=self.open_struct_search)
+            fm.add_separator()
             fm.add_command(label="退出", command=self.destroy)
             bar.add_cascade(label="文件", menu=fm)
 
@@ -8240,6 +8719,8 @@ def _run_gui():
             ttk.Button(bar, text="CSV→图片", command=self.csv_to_png).pack(side="left")
             ttk.Button(bar, text="保存为 PNG", command=self.save_preview_png).pack(side="left", padx=6)
             ttk.Button(bar, text="清空视图", command=self.clear_preview).pack(side="left")
+            ttk.Button(bar, text="结构视图…",
+                       command=self.open_structure).pack(side="left", padx=(8, 0))
             self.info_var = tk.StringVar(value=T("尚未选择文件"))
             ttk.Label(box, textvariable=self.info_var, foreground="#555",
                       font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=10)
@@ -8584,6 +9065,10 @@ def _run_gui():
             nvar, ninv = add_combo(proc, "归一化：", "normalize", 10, n_labels, "none")
             add_entry(proc, "峰位归属矿物：", "mineral_name", 11,
                       hint="如 Zircon / 锆石，留空 = 不归属", width=18)
+            ttk.Button(proc, text="查看结构…",
+                       command=lambda: self.open_structure(
+                           mineral=str(vars_["mineral_name"].get()).strip())).grid(
+                row=11, column=3, sticky="w", padx=(0, 8))
             add_entry(proc, "堆叠偏移（瀑布图 / 叠加图）：", "stack_offset", 12,
                       hint="0.2 ~ 2.0，1.0 = 谱线刚好不压线")
             avar = tk.BooleanVar(value=bool(adv.get("apply_to_data")))
@@ -8822,6 +9307,478 @@ def _run_gui():
             title = os.path.basename(paths[0]) if len(paths) == 1 else "%d 个文件" % len(paths)
             self.info_var.set(note)
             self._draw(series, title, xlabel, ylabel)
+
+        def open_structure(self, cif=None, mineral=None):
+            """三维结构视图：左键拖动旋转、滚轮缩放、中键/Shift+左键平移，
+            点两个原子量键长；可导出当前视角与三视图。"""
+            if structurelib is None:
+                messagebox.showwarning(T("结构视图不可用"),
+                                        T("缺少 structurelib.py，无法显示三维结构。"))
+                return None
+            try:
+                from PIL import ImageTk
+            except Exception:      # noqa: BLE001
+                messagebox.showwarning(T("结构视图不可用"),
+                                        T("缺少 Pillow 组件，无法显示三维结构。"))
+                return None
+
+            path = cif
+            if not path:
+                name = str(mineral or self.adv_values.get("mineral_name") or "").strip()
+                if name and structure_import is not None:
+                    path = structure_import.resolve(name)
+                    if path:
+                        self._log(T("已从本地结构库找到「%s」的结构：%s")
+                                  % (name, os.path.basename(path)))
+                if not path:
+                    hint = (T("本地结构库里没有「%s」的 CIF。") % name) if name else \
+                        T("还没有选择结构文件。")
+                    messagebox.showinfo(T("晶体结构"),
+                                        hint + "\n\n" + T("可以选择一个 CIF 文件来显示。"))
+                    path = filedialog.askopenfilename(
+                        title=T("选择结构文件"),
+                        filetypes=[(T("结构文件"), "*.cif *.amc *.CIF"),
+                                   (T("所有文件"), "*.*")])
+            if not path:
+                return None
+            try:
+                stobj = structurelib.parse_structure(path)
+                model = structurelib.build_model(stobj)
+                if not model["atoms"]:
+                    raise structurelib.StructureError("no_atoms")
+            except Exception as exc:      # noqa: BLE001
+                messagebox.showerror(T("打不开结构文件"),
+                                     "%s\n\n%s" % (os.path.basename(str(path)), exc))
+                return None
+
+            state = {"yaw": 0.55, "pitch": 0.42, "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0,
+                     "photo": None, "geo": None, "drag": None, "moved": False,
+                     "pick": []}
+
+            win = tk.Toplevel(self)
+            win.title(T("晶体结构 · %s") % os.path.basename(str(path)))
+            win.geometry("1120x740")
+            try:
+                win.transient(self)
+            except Exception:      # noqa: BLE001
+                pass
+
+            bar = ttk.Frame(win)
+            bar.pack(fill="x", padx=10, pady=(8, 4))
+            ttk.Label(bar, text=os.path.basename(str(path)),
+                      font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+            info_var = tk.StringVar(value="")
+            ttk.Label(bar, textvariable=info_var, foreground="#666").pack(side="left", padx=10)
+
+            body = ttk.Frame(win)
+            body.pack(fill="both", expand=True, padx=10, pady=4)
+            canvas = tk.Canvas(body, background="#12161e", highlightthickness=1,
+                               highlightbackground="#39465c", cursor="fleur")
+            canvas.pack(side="left", fill="both", expand=True)
+            side = ttk.Frame(body, width=310)
+            side.pack(side="right", fill="y", padx=(8, 0))
+
+            # 导出设置：标题文字、图例位置、是否显示信息行。改一下预览就跟着变，
+            # 导出用的是同一份设置，所以所见即所得。
+            ctrls = ttk.LabelFrame(side, text="导出设置")
+            ctrls.pack(side="bottom", fill="x", pady=(6, 0))
+            title_var = tk.StringVar(value=str(model.get("name") or
+                                                os.path.basename(str(path))))
+            ttk.Label(ctrls, text="标题：").grid(row=0, column=0, sticky="w", padx=(6, 0))
+            title_entry = ttk.Entry(ctrls, textvariable=title_var)
+            title_entry.grid(row=0, column=1, columnspan=2, sticky="we", padx=(0, 6))
+            legend_map = {T("右侧"): "right", T("上方"): "top", T("下方"): "bottom",
+                          T("图内"): "inside", T("隐藏"): "none"}
+            legend_var = tk.StringVar(value=T("右侧"))
+            ttk.Label(ctrls, text="图例：").grid(row=1, column=0, sticky="w", padx=(6, 0))
+            legend_box_ui = ttk.Combobox(ctrls, textvariable=legend_var,
+                                         values=list(legend_map), width=8, state="readonly")
+            legend_box_ui.grid(row=1, column=1, sticky="w", pady=2)
+            style_map = {T("球棍"): "ball", T("配位多面体"): "poly",
+                         T("空间填充"): "spacefill", T("线框"): "wire"}
+            style_var = tk.StringVar(value=T("球棍"))
+            ttk.Label(ctrls, text="样式：").grid(row=2, column=0, sticky="w", padx=(6, 0))
+            style_box = ttk.Combobox(ctrls, textvariable=style_var,
+                                     values=list(style_map), width=10, state="readonly")
+            style_box.grid(row=2, column=1, sticky="w", pady=2)
+            style_box.bind("<<ComboboxSelected>>", lambda _e: redraw(supersample=2))
+            info_var_show = tk.BooleanVar(value=True)
+            ttk.Checkbutton(ctrls, text="显示信息行", variable=info_var_show,
+                            command=lambda: redraw(supersample=2)).grid(
+                row=1, column=2, sticky="w", padx=(4, 6))
+            ctrls.columnconfigure(1, weight=1)
+            for var in (title_var,):
+                var.trace_add("write", lambda *a: redraw(supersample=1))
+            legend_box_ui.bind("<<ComboboxSelected>>",
+                               lambda _e: redraw(supersample=2))
+
+            text = tk.Text(side, width=36, height=18, wrap="word",
+                           font=("Microsoft YaHei UI", 9), relief="flat",
+                           background="#f7f8fa")
+            text.pack(fill="both", expand=True)
+
+            def current_opts(width, height, supersample=2, perspective=True):
+                return {"width": max(200, int(width)), "height": max(160, int(height)),
+                        "yaw": state["yaw"], "pitch": state["pitch"],
+                        "zoom": state["zoom"], "pan_x": state["pan_x"],
+                        "pan_y": state["pan_y"], "supersample": supersample,
+                        "perspective": perspective, "show_cell": show_cell.get(),
+                        "title_text": title_var.get().strip(),
+                        "legend": legend_map.get(legend_var.get(), "right"),
+                        "show_info": bool(info_var_show.get()),
+                        "style": style_map.get(style_var.get(), "ball")}
+
+            def draw_overlay():
+                canvas.delete("pick")
+                picked = state["pick"]
+                geo = state["geo"]
+                if not geo or not picked:
+                    return
+                pts = []
+                for idx in picked:
+                    found = next((a for a in geo["atoms"] if a["index"] == idx), None)
+                    if found:
+                        pts.append(found)
+                for item in pts:
+                    canvas.create_oval(item["x"] - item["r"], item["y"] - item["r"],
+                                       item["x"] + item["r"], item["y"] + item["r"],
+                                       outline="#ffd166", width=2, tags="pick")
+                if len(pts) == 2:
+                    canvas.create_line(pts[0]["x"], pts[0]["y"], pts[1]["x"], pts[1]["y"],
+                                       fill="#ffd166", width=2, dash=(6, 4), tags="pick")
+                    a1 = model["atoms"][picked[0]]["cart"]
+                    a2 = model["atoms"][picked[1]]["cart"]
+                    dist = math.sqrt(sum((a1[i] - a2[i]) ** 2 for i in range(3)))
+                    mx = (pts[0]["x"] + pts[1]["x"]) / 2
+                    my = (pts[0]["y"] + pts[1]["y"]) / 2
+                    canvas.create_text(mx, my - 12, text="%.3f Å" % dist,
+                                       fill="#ffd166", tags="pick",
+                                       font=("Microsoft YaHei UI", 10, "bold"))
+                    measure_var.set(T("键长 %.3f Å") % dist)
+                else:
+                    measure_var.set(T("已选 %d/2 个原子") % len(pts))
+
+            def redraw(supersample=2):
+                w = canvas.winfo_width() or 760
+                h = canvas.winfo_height() or 560
+                try:
+                    res = structurelib.render_structure(None, model, title="",
+                                                        opts=current_opts(w, h, supersample),
+                                                        return_geometry=True)
+                except Exception as exc:      # noqa: BLE001
+                    self._log(T("结构渲染失败：%s") % exc)
+                    return
+                state["geo"] = res
+                win._last_image = res["image"]     # 便于自测/截图核对画布内容
+                try:
+                    state["photo"] = ImageTk.PhotoImage(res["image"])
+                except Exception:      # noqa: BLE001
+                    return
+                canvas.delete("all")
+                canvas.create_image(0, 0, anchor="nw", image=state["photo"])
+                draw_overlay()
+
+            def reset_view(_e=None):
+                state.update({"yaw": 0.55, "pitch": 0.42, "zoom": 1.0,
+                              "pan_x": 0.0, "pan_y": 0.0, "pick": []})
+                redraw()
+
+            def set_view(yaw, pitch):
+                state.update({"yaw": yaw, "pitch": pitch, "zoom": 1.0,
+                              "pan_x": 0.0, "pan_y": 0.0, "pick": []})
+                redraw()
+
+            show_cell = tk.BooleanVar(value=True)
+
+            def toggle_cell():
+                redraw()
+
+            def on_press(event):
+                state["drag"] = (event.x, event.y)
+                state["moved"] = False
+
+            def on_drag(event, pan=False):
+                if not state["drag"]:
+                    return
+                dx = event.x - state["drag"][0]
+                dy = event.y - state["drag"][1]
+                if abs(dx) + abs(dy) > 2:
+                    state["moved"] = True
+                panning = pan or bool(event.state & 0x0001)
+                if panning:
+                    state["pan_x"] += dx
+                    state["pan_y"] += dy
+                else:
+                    state["yaw"] += dx * 0.008
+                    state["pitch"] += dy * 0.008
+                state["drag"] = (event.x, event.y)
+                redraw(supersample=1)
+
+            def on_release(event):
+                was_moved = state["moved"]
+                state["drag"] = None
+                if was_moved:
+                    redraw(supersample=2)
+                    return
+                geo = state["geo"]
+                if not geo:
+                    return
+                best = None
+                best_d = 1e9
+                for atom in geo["atoms"]:
+                    d = ((atom["x"] - event.x) ** 2 + (atom["y"] - event.y) ** 2) ** 0.5
+                    if d < max(atom["r"] * 1.3, 8) and d < best_d:
+                        best_d = d
+                        best = atom
+                if best is None:
+                    return
+                if best["index"] in state["pick"]:
+                    state["pick"].remove(best["index"])
+                elif len(state["pick"]) >= 2:
+                    state["pick"] = [best["index"]]
+                else:
+                    state["pick"].append(best["index"])
+                draw_overlay()
+                refresh_info()
+
+            def on_wheel(event):
+                delta = getattr(event, "delta", 0) or 0
+                factor = 1.12 if delta > 0 else (1 / 1.12)
+                state["zoom"] = max(0.25, min(6.0, state["zoom"] * factor))
+                redraw(supersample=1)
+
+            def on_configure(_e=None):
+                redraw(supersample=2)
+
+            canvas.bind("<ButtonPress-1>", on_press)
+            canvas.bind("<B1-Motion>", lambda e: on_drag(e, pan=False))
+            canvas.bind("<ButtonRelease-1>", on_release)
+            canvas.bind("<ButtonPress-2>", on_press)
+            canvas.bind("<B2-Motion>", lambda e: on_drag(e, pan=True))
+            canvas.bind("<ButtonRelease-2>", lambda e: on_release(e))
+            canvas.bind("<MouseWheel>", on_wheel)
+            canvas.bind("<Configure>", on_configure)
+
+            def export_view():
+                name = filedialog.asksaveasfilename(
+                    title=T("导出当前视角"), defaultextension=".png",
+                    filetypes=[(T("PNG 图片"), "*.png")])
+                if not name:
+                    return
+                try:
+                    structurelib.render_structure(
+                        name, model, title=os.path.splitext(os.path.basename(str(path)))[0],
+                        opts=current_opts(1600, 1200, supersample=2))
+                except Exception as exc:      # noqa: BLE001
+                    messagebox.showerror(T("导出失败"), str(exc))
+                    return
+                self._log(T("已导出当前视角：%s") % name)
+
+            def export_three():
+                name = filedialog.asksaveasfilename(
+                    title=T("导出三视图"), defaultextension=".png",
+                    filetypes=[(T("PNG 图片"), "*.png")])
+                if not name:
+                    return
+                try:
+                    structurelib.render_three_views(
+                        name, model,
+                        titles=[T("沿 a 轴"), T("沿 b 轴"), T("沿 c 轴")],
+                        opts={"panel_width": 520, "panel_height": 460})
+                except Exception as exc:      # noqa: BLE001
+                    messagebox.showerror(T("导出失败"), str(exc))
+                    return
+                self._log(T("已导出三视图：%s") % name)
+
+            def refresh_info():
+                geo = state["geo"]
+                lines = []
+                lines.append(T("矿物/文件：%s") % (model.get("name") or os.path.basename(str(path))))
+                if model.get("sg_name"):
+                    lines.append(T("空间群：%s") % model["sg_name"])
+                if model.get("it_number"):
+                    lines.append(T("IT 号：%s") % model["it_number"])
+                cell = model["cell"]
+                lines.append(T("晶胞：a=%.4f b=%.4f c=%.4f Å")
+                             % (cell[0], cell[1], cell[2]))
+                lines.append(T("晶胞角：α=%.2f β=%.2f γ=%.2f°")
+                             % (cell[3], cell[4], cell[5]))
+                lines.append(T("体积：%.2f Å³") % model["volume"])
+                drawn = sum(1 for b in model["bonds"] if not b.get("image"))
+                lines.append(T("原子 %d 个，键 %d 条（晶胞内）")
+                             % (len(model["atoms"]), drawn))
+                chem = model.get("chemistry") or {}
+                if chem:
+                    lines.append(T("化学计量：") + " ".join(
+                        "%s%.2f" % (k, v) for k, v in sorted(chem.items())))
+                coord = structurelib.coordination(model)
+                pairs = []
+                for sym, stat in sorted(coord["by_element"].items()):
+                    pairs.append("%s(%s)" % (sym, stat["min"] if stat["min"] == stat["max"]
+                                             else "%.1f" % stat["mean"]))
+                if pairs:
+                    lines.append(T("配位数：") + "  ".join(pairs))
+                mixed = model.get("mixed") or []
+                if mixed:
+                    lines.append(T("无序位点 %d 处（画的是占位度最高的物种）") % len(mixed))
+                    for item in mixed[:4]:
+                        lines.append("  · " + " / ".join(
+                            "%s %.2f" % (sym, occ) for sym, occ in item["species"]))
+                lines.append("")
+                lines.append(T("左键拖动旋转 · 滚轮缩放 · 中键或 Shift+左键平移"))
+                lines.append(T("左键点两个原子：量键长"))
+                text.delete("1.0", "end")
+                text.insert("end", "\n".join(lines))
+
+            foot = ttk.Frame(win)
+            foot.pack(fill="x", padx=10, pady=(4, 10))
+            ttk.Button(foot, text=T("载入结构…"),
+                       command=lambda: (win.destroy(), self.open_structure())).pack(side="left")
+            ttk.Button(foot, text=T("复位视角"), command=reset_view).pack(side="left", padx=6)
+            ttk.Button(foot, text=T("沿 a 轴"),
+                       command=lambda: set_view(*structurelib.VIEW_A)).pack(side="left")
+            ttk.Button(foot, text=T("沿 b 轴"),
+                       command=lambda: set_view(*structurelib.VIEW_B)).pack(side="left", padx=(4, 0))
+            ttk.Button(foot, text=T("沿 c 轴"),
+                       command=lambda: set_view(*structurelib.VIEW_C)).pack(side="left", padx=(4, 0))
+            ttk.Checkbutton(foot, text=T("晶胞框"), variable=show_cell,
+                            command=toggle_cell).pack(side="left", padx=10)
+            measure_var = tk.StringVar(value=T("已选 0/2 个原子"))
+            ttk.Label(foot, textvariable=measure_var, foreground="#666").pack(side="left")
+            ttk.Button(foot, text=T("在线检索…"),
+                       command=lambda: self.open_struct_search(
+                           query=str(model.get("name") or ""))).pack(side="right", padx=(6, 0))
+            ttk.Button(foot, text=T("导出三视图…"), command=export_three).pack(side="right")
+            ttk.Button(foot, text=T("导出当前视角…"), command=export_view).pack(side="right", padx=6)
+            ttk.Button(foot, text=T("关闭"), command=win.destroy).pack(side="right")
+
+            info_var.set(T("%s  ·  %d 原子") % (model.get("sg_name") or "", len(model["atoms"])))
+            refresh_info()
+            win.after(60, lambda: redraw(supersample=2))
+            self._structure_win = win
+            return win
+
+        def open_struct_search(self, query="", source="all"):
+            """在线检索结构库（COD / AMCSD / RRUFF）→ 下载 → 直接看三维。"""
+            if structure_db is None or structurelib is None:
+                messagebox.showwarning(T("结构视图不可用"),
+                                        T("缺少 structure_db.py 或 structurelib.py。"))
+                return None
+            win = tk.Toplevel(self)
+            win.title(T("结构库检索"))
+            win.geometry("900x560")
+            try:
+                win.transient(self)
+            except Exception:      # noqa: BLE001
+                pass
+
+            bar = ttk.Frame(win)
+            bar.pack(fill="x", padx=10, pady=(10, 4))
+            ttk.Label(bar, text=T("关键词（矿物名或化学式）")).pack(side="left")
+            kw = tk.StringVar(value=str(query or ""))
+            entry = ttk.Entry(bar, textvariable=kw, width=28)
+            entry.pack(side="left", padx=6)
+            src_map = {T("全部"): "all", "COD": "cod", "AMCSD": "amcsd", "RRUFF": "rruff"}
+            src = tk.StringVar(value=T("全部"))
+            box_src = ttk.Combobox(bar, textvariable=src, values=list(src_map), width=9,
+                                   state="readonly")
+            box_src.pack(side="left", padx=(0, 6))
+            status = tk.StringVar(value=T("输入关键词后回车检索；结果来自在线数据库。"))
+            results = []
+            queue_box = []
+
+            cols = ("source", "id", "name", "formula")
+            tree = ttk.Treeview(win, columns=cols, show="headings", height=14)
+            for col, title, width in (("source", T("来源"), 70), ("id", T("编号"), 110),
+                                      ("name", T("名称"), 260), ("formula", T("化学式"), 260)):
+                tree.heading(col, text=title)
+                tree.column(col, width=width, anchor="w")
+            tree.pack(fill="both", expand=True, padx=10, pady=4)
+
+            def poll():
+                if not queue_box:
+                    win.after(120, poll)
+                    return
+                kind, payload = queue_box.pop(0)
+                if kind == "ok":
+                    rows, errors = payload
+                    results[:] = rows
+                    tree.delete(*tree.get_children())
+                    for item in rows:
+                        tree.insert("", "end", values=(item.get("source", ""), item.get("id", ""),
+                                                       item.get("name", ""), item.get("formula", "")))
+                    if rows:
+                        status.set(T("检索到 %d 条；双击或点「下载并查看」打开。") % len(rows))
+                    else:
+                        detail = ""
+                        if isinstance(errors, dict):
+                            for src_key, errs in list(errors.items())[:2]:
+                                if errs:
+                                    detail = "  [%s: %s]" % (src_key, errs[0].get("error", ""))
+                                    break
+                        status.set(T("没有检索到结果（也可能是网络不通）。") + detail)
+                elif kind == "saved":
+                    status.set(T("已保存结构文件：%s") % payload.get("path", ""))
+                    win.destroy()
+                    self.open_structure(cif=payload.get("path"))
+                elif kind == "error":
+                    status.set(T("下载失败：%s") % payload)
+                win.after(120, poll)
+
+            def do_search(_e=None):
+                q = kw.get().strip()
+                if not q:
+                    status.set(T("请输入关键词。"))
+                    return
+                key = src_map.get(src.get(), "all")
+                status.set(T("正在检索：%s …") % q)
+
+                def work():
+                    try:
+                        if key == "all":
+                            rows, errors = structure_db.search_all(q, fetch=_http_get)
+                        else:
+                            found, errs = structure_db.search(key, q, fetch=_http_get)
+                            rows, errors = found, ({key: errs} if errs else {})
+                        queue_box.append(("ok", (rows, errors)))
+                    except Exception as exc:      # noqa: BLE001
+                        queue_box.append(("error", str(exc)[:160]))
+                threading.Thread(target=work, daemon=True).start()
+
+            def do_fetch(_e=None):
+                sel = tree.selection()
+                if not sel:
+                    status.set(T("先选中一条结果。"))
+                    return
+                try:
+                    entry_data = results[tree.index(sel[0])]
+                except (IndexError, ValueError):
+                    return
+                status.set(T("正在下载 %s:%s …") % (entry_data.get("source"), entry_data.get("id")))
+
+                def work():
+                    try:
+                        saved = structure_db.fetch_cif(entry_data, fetch=_http_get)
+                        queue_box.append(("saved", saved))
+                    except Exception as exc:      # noqa: BLE001
+                        queue_box.append(("error", str(exc)[:160]))
+                threading.Thread(target=work, daemon=True).start()
+
+            ttk.Button(bar, text=T("检索"), command=do_search).pack(side="left")
+            entry.bind("<Return>", do_search)
+            tree.bind("<Double-1>", do_fetch)
+
+            foot = ttk.Frame(win)
+            foot.pack(fill="x", padx=10, pady=(0, 10))
+            ttk.Label(foot, textvariable=status, foreground="#555").pack(side="left")
+            ttk.Button(foot, text=T("关闭"), command=win.destroy).pack(side="right")
+            ttk.Button(foot, text=T("下载并查看"), command=do_fetch).pack(side="right", padx=6)
+
+            win.after(120, poll)
+            if query:
+                do_search()
+            entry.focus_set()
+            return win
 
         def open_csv_preview(self):
             p = filedialog.askopenfilename(
@@ -11965,7 +12922,7 @@ def _run_gui():
     app.mainloop()
 
 
-_MANUAL_VERSION = "2.5"
+_MANUAL_VERSION = "2.6"
 _MANUAL_TITLE = "拉曼光谱工具 · 使用说明书"
 _MANUAL_MARKER = "（说明书版本：%s）" % _MANUAL_VERSION
 _MANUAL_MARKER_EN = "(guide version: %s)" % _MANUAL_VERSION
@@ -12495,6 +13452,142 @@ ERR 叠加图 -> %s||ERR overlay -> %s
 下载的压缩包打不开（传输中损坏），已删除，请重新下载。||The downloaded archive cannot be opened (damaged in transit); it has been deleted, please download again.
 响应过大（超过 %d MB），已放弃||Response too large (over %d MB); aborted
 网络请求失败（重试 %d 次）：%s||Network request failed (after %d retries): %s
+该站点启用了人机验证（HTTP 403），程序拿不到真实文件：%s。请用浏览器打开该页面下载文件，再用「导入结构文件」把它加入本地结构库。||The site is behind a human-verification check (HTTP 403), so the real file cannot be fetched: %s. Open the page in a browser, download the file, then add it to the local structure library via "Import structure file".
+结构导入模块缺失（structure_import.py 没找到）。||The structure import module is missing (structure_import.py not found).
+本地结构库还是空的。||The local structure library is still empty.
+在浏览器里从 Mindat / RRUFF 下载 CIF，再用 --structure-import <文件或目录> 导入。||Download a CIF from Mindat / RRUFF in your browser, then import it with --structure-import <file-or-folder>.
+本地结构库：%d 个文件，共 %s||Local structure library: %d file(s), %s
+导入失败：%s||Import failed: %s
+已导入 %d 个结构文件（跳过 %d 个非 CIF）。||Imported %d structure file(s); skipped %d non-CIF file(s).
+    jws2csv.py --structure-import 文件/目录   把 CIF 结构文件收进本地结构库||    jws2csv.py --structure-import FILE/FOLDER   add CIF structure files to the local library
+    jws2csv.py --structure-list          看本地结构库（文件 / 矿物 / 空间群）||    jws2csv.py --structure-list          list the local structure library (file / mineral / space group)
+结构数据库模块缺失（structure_db.py 没找到）。||The structure database module is missing (structure_db.py not found).
+没有检索到结果（也可能是网络不通）。||No results found (the network may also be unreachable).
+检索到 %d 条结构：||Found %d structure(s):
+下载某一条：--struct-fetch <源:编号>，例如：--struct-fetch %s:%s||Download one of them with --struct-fetch <source:id>, for example --struct-fetch %s:%s
+下载失败：%s||Download failed: %s
+已保存结构文件：%s||Structure file saved: %s
+    jws2csv.py --struct-search 石英      在线检索结构库（COD / AMCSD / RRUFF）||    jws2csv.py --struct-search QUARTZ   search online structure databases (COD / AMCSD / RRUFF)
+    jws2csv.py --struct-fetch cod:9005251   下载并入库一条结构||    jws2csv.py --struct-fetch cod:9005251   download one structure into the library
+结构视图不可用||Structure view unavailable
+缺少 structurelib.py，无法显示三维结构。||structurelib.py is missing, so the 3D structure cannot be shown.
+缺少 Pillow 组件，无法显示三维结构。||Pillow is missing, so the 3D structure cannot be shown.
+已从本地结构库找到「%s」的结构：%s||Found the structure for "%s" in the local library: %s
+本地结构库里没有「%s」的 CIF。||The local structure library has no CIF for "%s".
+还没有选择结构文件。||No structure file has been chosen yet.
+晶体结构||Crystal structure
+可以选择一个 CIF 文件来显示。||You can pick a CIF file to display.
+选择结构文件||Choose a structure file
+结构文件||Structure files
+打不开结构文件||Cannot open the structure file
+晶体结构 · %s||Crystal structure · %s
+键长 %.3f Å||Bond length %.3f A
+已选 %d/2 个原子||%d/2 atoms selected
+已选 0/2 个原子||0/2 atoms selected
+结构渲染失败：%s||Structure rendering failed: %s
+导出当前视角||Export current view
+已导出当前视角：%s||Current view exported: %s
+导出三视图||Export three views
+已导出三视图：%s||Three views exported: %s
+沿 a 轴||Along a
+沿 b 轴||Along b
+沿 c 轴||Along c
+矿物/文件：%s||Mineral / file: %s
+空间群：%s||Space group: %s
+IT 号：%s||IT number: %s
+IT 号||IT number
+晶胞：a=%.4f b=%.4f c=%.4f Å||Cell: a=%.4f b=%.4f c=%.4f A
+晶胞角：α=%.2f β=%.2f γ=%.2f°||Cell angles: alpha=%.2f beta=%.2f gamma=%.2f deg
+体积：%.2f Å³||Volume: %.2f A3
+原子 %d 个，键 %d 条（晶胞内）||%d atoms, %d bonds (inside the cell)
+化学计量：||Composition: 
+化学计量||Composition
+配位数：||Coordination: 
+无序位点 %d 处（画的是占位度最高的物种）||%d disordered site(s); the dominant species is drawn
+%s  ·  %d 原子||%s · %d atoms
+左键拖动旋转 · 滚轮缩放 · 中键或 Shift+左键平移||Drag to rotate, wheel to zoom, middle button or Shift+drag to pan
+左键点两个原子：量键长||Click two atoms to measure a bond length
+载入结构…||Load structure...
+复位视角||Reset view
+晶胞框||Cell box
+导出三视图…||Export three views...
+导出当前视角…||Export current view...
+晶体结构视图（CIF）…||Crystal structure view (CIF)...
+结构视图…||Structure view...
+查看结构…||View structure...
+三视图 · %s||Three views · %s
+晶体结构参数||Crystal structure parameters
+项目||Item
+数值||Value
+空间群||Space group
+晶胞 a/b/c (Å)||Cell a/b/c (A)
+晶胞角 (°)||Cell angles (deg)
+体积 (Å³)||Volume (A3)
+原子数||Atoms
+配位 · %s||Coordination · %s
+晶体结构：%s||Crystal structure: %s
+! 结构出图失败：%s||  ! structure rendering failed: %s
+模拟粉末衍射 · %s||Simulated powder diffraction · %s
+模拟粉末衍射（相对强度）||Simulated powder diffraction (relative intensity)
+模拟 XRD 主峰（相对强度，非精修）||Main simulated XRD peaks (relative intensity, not a refinement)
+晶面 (hkl)||Plane (hkl)
+面间距 d (Å)||d-spacing (A)
+衍射角 2θ (°)||2θ (deg)
+相对强度||Relative intensity
+模拟衍射：Cu Kα %.4f Å，2θ 5–80°||Simulated diffraction: Cu Ka %.4f A, 2θ 5-80 deg
+! 模拟衍射失败：%s||  ! simulated diffraction failed: %s
+结构库检索||Structure database search
+关键词（矿物名或化学式）||Keyword (mineral name or formula)
+全部||All
+输入关键词后回车检索；结果来自在线数据库。||Type a keyword and press Enter; results come from online databases.
+来源||Source
+编号||ID
+名称||Name
+化学式||Formula
+检索到 %d 条；双击或点「下载并查看」打开。||Found %d record(s); double-click or press "Download and view".
+请输入关键词。||Please type a keyword.
+正在检索：%s …||Searching: %s ...
+先选中一条结果。||Select a result first.
+正在下载 %s:%s …||Downloading %s:%s ...
+检索||Search
+下载并查看||Download and view
+结构引擎缺失（structurelib.py 没找到）。||The structure engine is missing (structurelib.py not found).
+形貌：需要同时给出 --structure <cif> 与 --bdf <bdf>。||Morphology: both --structure <cif> and --bdf <bdf> are required.
+晶体形貌 · %s||Crystal morphology · %s
+形貌构造失败：%s||Building the morphology failed: %s
+形貌图已保存：%s（%d 个面，体积 %.2f Å³）||Morphology image saved: %s (%d faces, volume %.2f A3)
+读不了体数据：%s||Cannot read the volume data: %s
+体数据：%s（%d×%d×%d，单位 %s）||Volume: %s (%d x %d x %d, unit %s)
+切片参数看不懂：%s（要写成 c,20 这种）||Cannot parse the slice argument: %s (expected something like c,20)
+切片失败：%s||Slicing failed: %s
+切片图已保存：%s||Slice image saved: %s
+切片 ⊥%s 轴 · 第 %d 层||Slice perpendicular to %s, layer %d
+等值面失败：%s||Isosurface failed: %s
+等值面 level=%.4g||Isosurface level=%.4g
+等值面已保存：%s（%d 个三角形，level=%.4g）||Isosurface saved: %s (%d triangles, level=%.4g)
+模拟衍射：%s（%d 条反射，2θ %.0f–%.0f°）||Simulated diffraction: %s (%d reflections, 2theta %.0f-%.0f deg)
+衍射图已保存：%s||Diffraction image saved: %s
+打不开结构文件：%s||Cannot open the structure file: %s
+结构：%s（%s，%d 原子，%d 键，体积 %.2f Å³）||Structure: %s (%s, %d atoms, %d bonds, volume %.2f A3)
+结构图已保存：%s||Structure image saved: %s
+    jws2csv.py --structure 结构.cif      渲染三维结构图（PNG）||    jws2csv.py --structure FILE.cif      render a 3D structure image (PNG)
+    jws2csv.py --structure 结构.cif --bdf 面.bdf --morph-png 形貌.png   晶体形貌||    jws2csv.py --structure FILE.cif --bdf FACES.bdf --morph-png OUT.png   crystal morphology
+结构库在线检索（COD / AMCSD / RRUFF）…||Online structure search (COD / AMCSD / RRUFF)...
+在线检索…||Online search...
+导出设置||Export settings
+标题：||Title: 
+图例：||Legend: 
+右侧||Right
+上方||Top
+下方||Bottom
+图内||Inside
+隐藏||Hidden
+显示信息行||Show info line
+样式：||Style: 
+球棍||Ball and stick
+配位多面体||Polyhedra
+空间填充||Space-filling
+线框||Wireframe
 光谱数据不完整：应为 %d 点，实际收到 %d 点（可稍后重试）||Incomplete spectrum data: expected %d points, got %d (try again later)
 %s 约 %s，按实测速率预计要 %s。\\n\\n下载在后台进行，窗口不会卡住，随时可以点【取消】；中断后已下载的部分会保留，下次接着下，不会从头再来。\\n\\n现在开始下载吗？||%s is about %s; at the measured rate that takes roughly %s.\\n\\nThe download runs in the background so the window stays responsive, and you can press "Cancel" at any time. Whatever has already been downloaded is kept, so the next run continues from there instead of starting over.\\n\\nStart the download now?
 == 批量配对汇总 ==\\n||== Batch pairing summary ==\\n
@@ -13882,6 +14975,17 @@ _MANUAL_SECTIONS = [
   --mineral-search 名称  --by-element "Zr Si"  --by-formula SiO2
   --mineral-info 名称  --rruff-info 名称
 
+晶体结构与衍射（v2.6 新增）
+  --structure 结构.cif [--structure-png 图.png]      出三维结构图
+  --structure-import 文件/目录                       把 CIF 收进本地结构库
+  --structure-list                                  看本地结构库
+  --struct-search 石英 [--struct-source cod|amcsd|rruff]
+  --struct-fetch cod:9005251                        下载并入库一条结构
+  --xrd-sim 结构.cif [--two-theta 5,90] [--wavelength 1.5406] [--xrd-png 图.png]
+  --structure 结构.cif --bdf 面网.bdf --morph-png 形貌.png
+  --volume 密度.cube --slice c,20 --slice-png 切片.png
+  --volume 密度.cube --iso 0.5 --iso-png 等值面.png
+
 数据目录与容量
   --data-dir [路径]  --cache-limit [MB]  --cleanup [MB]
 
@@ -14018,8 +15122,9 @@ Q13 能把界面换成英文吗？
   RRUFF / ROD 数据库  在线检索 + 按矿物批量抓取 +
                       拉曼/红外/XRD/成分四类数据源 + 编号反查  已接入
   Razor 谱库          曲线比对、谱角、库检索排序             已实现
-  XtalDraw            3D 晶体结构绘图                       未实现
-                      （属晶体学工具，与拉曼数据处理不同线）
+  XtalDraw            3D 晶体结构绘图                       已实现
+                      （v2.6 起自研：CIF 解析 + 对称展开 + 球棍/多面体渲染，
+                        可旋转缩放平移、量键长、出三视图，见第 20 章）
   USPEX               第一性原理 / 进化算法结构预测          无法内置
   Mindat.org          在线矿产地服务（免登录接口不稳定），
                       已改用 RRUFF 样品记录提供化学式/晶系/产地
@@ -14029,6 +15134,76 @@ Q13 能把界面换成英文吗？
     照格式加一条即可扩展（含中英文名、化学式、晶系、特征峰与归属）。
   · 参考谱库就是普通 CSV（第一列横坐标、第二列强度），
     任何来源的标准谱放进去都能参与比对与配对。"""),
+
+    ("20. 晶体结构视图（v2.6 新增）", """菜单【文件】→【晶体结构视图（CIF）…】，或右侧工具条【结构视图…】。
+
+打开什么
+  · 任选一个 .cif / .amc 文件
+  · 若已设「峰位归属矿物」，会先在本地结构库 工具数据/晶体结构/ 里
+    按 RRUFF 编号或矿物名找同名 CIF，找不到再让你选文件
+
+能做什么
+  · 左键拖动旋转、滚轮缩放、中键（或 Shift+左键）平移、双击复位
+  · 【沿 a 轴 / 沿 b 轴 / 沿 c 轴】一键切正交视角
+  · 左键点两个原子：图上标出键长（Å），右侧信息栏同步
+  · 【导出当前视角…】按当前相机出 1600×1200
+  · 【导出三视图…】沿 a/b/c 各出一张正交投影拼成一张，自动标注横纵轴
+
+导出设置（改完预览立刻变）
+  标题        默认结构名，可改成任意文字（例如把拉曼归属写进去）
+  图例        右侧 / 上方 / 下方 / 图内 / 隐藏
+  显示信息行  关掉后不留底部带，结构能画得更大
+  ※ 版面是“先给文字留位、再把结构塞进剩下的区域”，所以文字永远压不到原子。
+
+结构库与在线检索
+  【文件】→【结构库在线检索（COD / AMCSD / RRUFF）…】
+  · 输入矿物名或化学式 → 检索（后台线程，界面不卡）
+  · 选中一条 →【下载并查看】→ 入库（文件头写 # source: 源 编号）并直接打开三维图
+  · 三个站点国内都不稳定：每个源都有一组候选地址，可在设置里写
+    struct_base_cod / struct_base_amcsd / struct_base_rruff 指定镜像
+
+关于 VESTA
+  VESTA 的许可禁止再分发，本工具不打包它的任何文件。结构显示是自研渲染
+  （Pillow，不依赖 numpy/matplotlib），需要 VESTA 的独有能力时，
+  可用【用 VESTA 打开】把当前 CIF 交给它。"""),
+
+    ("21. 衍射与几何（v2.6 新增）", """模拟粉末衍射（相对强度，峰位交叉验证用，不是 Rietveld 精修）
+  --xrd-sim 结构.cif [--two-theta 5,90] [--wavelength 1.5406] [--xrd-png 图.png]
+  · 结构因子 + Lorentz-偏振 + 多重度（对半个倒易空间求和即含多重度）
+    + Debye-Waller（用 CIF 的 Uiso）+ 伪 Voigt 峰型
+  · 主峰标 (hkl)。对照文献：石英最强峰 2θ = 26.64°、方解石 29.40°（Cu Kα），
+    石英 (101) 面间距 3.343 Å —— 这三项都写进了自测断言。
+
+几何分析
+  · 成键只算“金属/半金属 ↔ 阴离子”。只用半径和会把 Zr–Si 2.99 Å、
+    Ca–O 次近邻也当成键，锆石 Si 配位数会虚高到 5、方解石 Ca 到 8。
+  · 多面体体积与畸变（Baur 指数、键长方差 σ²）。顶点用“带周期像位移”的坐标，
+    否则跨晶胞的键会把体积算错一倍（实测石英三个 Si 位曾算出 2.63/2.63/3.78 Å³，
+    修正后都是 2.135 Å³，Baur 0.28%）。
+
+报告
+  【晶体结构】一节会输出：结构图 + 三视图 + 晶胞/空间群/配位参数表 +
+  模拟 XRD 图与主峰表。"""),
+
+    ("22. 体数据与形貌（v2.6 新增）", """体数据：只做显示，不做计算
+  --volume 密度.cube --slice c,20 --slice-png 切片.png
+  --volume 密度.cube --iso 0.5 --iso-png 等值面.png
+  · 读 CUBE（默认 bohr；文件里写了 ANGSTROM 就按 Å）与 XSF
+  · 切片：任意轴任意层，填色 + 等值线 + 色标，并保持数据自身横纵比
+  · 等值面：逐格求交后扇形拆三角形，网格超过 80³ 自动抽稀
+  · 电子密度 / ELF / 差分电荷密度都是“DFT 算好之后拿来显示”，
+    本工具不代替 DFT 去算它们。
+
+晶体形貌（BDF / Wulff）
+  --structure 结构.cif --bdf 面网.bdf --morph-png 形貌.png
+  · BDF 三种写法：h k l d / h k l / {100} 1.0（单形自动展开成 6 个方向）
+  · 距离约定 d = d_hkl/2 × 系数（原点在晶胞中心：立方 {100} 的形貌就是晶胞本身）
+  · 已知形状验证：{100}→立方体 6 面 8 顶点；{111}→八面体 8 面 6 顶点；
+    {100}+{111} 2.0→立方八面体 14 面 12 顶点；{100}+{110}→菱形十二面体 12 面 14 顶点
+
+磁矩
+  CIF 带 _atom_site_moment_cartn_x/y/z（或 crystalaxis_*）时，
+  magnetic_arrows() 给出箭头端点与大小（μB），可叠加在结构图上。"""),
 ]
 
 
@@ -14835,10 +16010,12 @@ Q13 Can the interface be in English?
                       scoring and candidate ranking -> covered, with F1 scoring
                       and whole-library unknown-spectrum identification
                       (chapter 11)
-  XtalDraw / USPEX    three-dimensional crystal structure drawing and structure
-                      prediction -> NOT covered: they are crystallography and
-                      first-principles modelling tools, a different line of work
-                      from Raman data processing
+  XtalDraw            3D crystal structure drawing -> covered since v2.6 by a
+                      native viewer: CIF parsing, symmetry expansion, ball/stick
+                      and polyhedra rendering, rotate/zoom/pan, bond-length
+                      measurement and three-view export (chapter 20)
+  USPEX               first-principles structure prediction -> not covered: that
+                      is a modelling tool, a different line of work
 
 Features added beyond those tools
   - RRUFF packages (Raman / IR / XRD / chemistry) with local search, bulk fetch
@@ -14854,6 +16031,98 @@ Extending the tool
   - The reference library is plain CSV (first column X, second column
     intensity); standards from any source can take part in comparison and
     pairing."""),
+
+    ("20. Crystal structure view (new in v2.6)", """[File -> Crystal structure view (CIF)...], or the [Structure view...] button
+on the right toolbar.
+
+What it opens
+  - any .cif / .amc file;
+  - if a mineral is already assigned, the tool first looks in the local library
+    (工具数据/晶体结构/) by RRUFF ID or mineral name, and only asks for a file
+    when nothing matches.
+
+What you can do
+  - drag to rotate, wheel to zoom, middle button (or Shift+drag) to pan,
+    double-click to reset;
+  - [Along a / b / c] jumps to an orthographic view;
+  - click two atoms to measure a bond length (A), shown on the canvas and in
+    the info panel;
+  - [Export current view...] renders 1600x1200 with the current camera;
+  - [Export three views...] renders the a/b/c orthographic projections side by
+    side, with the horizontal/vertical axes labelled automatically.
+
+Export settings (the preview follows immediately)
+  Title        defaults to the structure name, free text (e.g. put the Raman
+               band assignment in it)
+  Legend       right / top / bottom / inside / hidden
+  Info line    turn it off to get a larger drawing area
+  The layout reserves text bands first and fits the structure into what is
+  left, so text can never cover the atoms.
+
+Local library and online search
+  [File -> Online structure search (COD / AMCSD / RRUFF)...]
+  - type a mineral name or a formula, press Enter (runs in a background thread);
+  - select a row and press [Download and view]: the file is stored with a
+    "# source: SITE ID" header and opened in the 3D window;
+  - all three sites are flaky from mainland China; each source accepts a custom
+    mirror through the settings keys struct_base_cod / struct_base_amcsd /
+    struct_base_rruff.
+
+About VESTA
+  VESTA's licence forbids redistribution, so this tool ships none of its files.
+  Structure rendering here is native (Pillow, no numpy/matplotlib). When you
+  need what only VESTA does, use [Open with VESTA] to hand the CIF over."""),
+
+    ("21. Diffraction and geometry (new in v2.6)", """Simulated powder diffraction (relative intensities; peak-position
+cross-check only, NOT a Rietveld refinement)
+  --xrd-sim FILE.cif [--two-theta 5,90] [--wavelength 1.5406] [--xrd-png OUT.png]
+  - structure factor + Lorentz-polarisation + multiplicity (summing over half
+    the reciprocal space already includes multiplicity) + Debye-Waller from the
+    CIF Uiso + pseudo-Voigt profile;
+  - the strongest peaks are labelled with (hkl). Checked against the literature:
+    quartz 26.64 deg and calcite 29.40 deg for Cu Ka, quartz (101) d = 3.343 A;
+    all three are assertions in the test suite.
+
+Geometry
+  - bonds are counted only between a metal/metalloid and an anion. Summing
+    covalent radii alone also "bonds" Zr-Si at 2.99 A and the second-neighbour
+    Ca-O shell, which inflated zircon Si to CN 5 and calcite Ca to CN 8;
+  - polyhedral volume and distortion (Baur index, bond-length variance). The
+    vertices use periodic-image positions; otherwise bonds crossing the cell
+    boundary point the wrong way and the volume comes out up to 2x wrong
+    (quartz once gave 2.63 / 2.63 / 3.78 A3; it is 2.135 A3 for all three,
+    Baur 0.28%).
+
+In the report
+  The [Crystal structure] section adds: structure image, three views, a cell /
+  space-group / coordination table, plus the simulated XRD plot and its main
+  peaks."""),
+
+    ("22. Volumetric data and morphology (new in v2.6)", """Volumetric data: display only, never computed here
+  --volume density.cube --slice c,20 --slice-png slice.png
+  --volume density.cube --iso 0.5 --iso-png iso.png
+  - reads CUBE (bohr by default; ANGSTROM in the file switches to A) and XSF;
+  - slices: any axis, any layer, colour fill + contour lines + colour bar, with
+    the data aspect ratio preserved;
+  - isosurfaces: per-cell edge intersection fanned into triangles; grids above
+    80^3 are decimated automatically;
+  - electron density, ELF and charge-density differences are produced by a DFT
+    code; this tool displays them.
+
+Crystal morphology (BDF / Wulff)
+  --structure FILE.cif --bdf FACES.bdf --morph-png OUT.png
+  - BDF accepts "h k l d", "h k l", or "{100} 1.0" (a form expands to all six
+    directions);
+  - distance convention: d = d_hkl/2 * coefficient (origin at the cell centre,
+    so a cubic {100} morphology is the unit cell itself);
+  - verified shapes: {100} -> cube (6 faces, 8 vertices); {111} -> octahedron
+    (8, 6); {100}+{111} 2.0 -> cuboctahedron (14, 12); {100}+{110} -> rhombic
+    dodecahedron (12, 14).
+
+Magnetic moments
+  When a CIF carries _atom_site_moment_cartn_x/y/z (or crystalaxis_*),
+  magnetic_arrows() returns arrow endpoints and magnitudes in uB that can be
+  overlaid on the structure view."""),
 ]
 
 

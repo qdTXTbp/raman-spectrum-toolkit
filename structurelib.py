@@ -1,0 +1,2184 @@
+# -*- coding: utf-8 -*-
+"""晶体结构引擎：CIF 解析 · 对称展开 · 成键 · 三维渲染。
+
+设计约束（与主程序的既有策略一致）：
+  * 不 import tkinter、不 import numpy、不 import matplotlib；
+  * Pillow 可选导入，缺了只影响出图，解析与几何照常；
+  * 纯标准库 + 内置静态表（structure_data），运行时零第三方依赖。
+
+坐标约定：分数坐标 (fx,fy,fz) 经晶胞矩阵换算成笛卡尔坐标，a 轴沿 x。
+"""
+from __future__ import annotations
+
+import math
+import os
+import re
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    _HAVE_PIL = True
+except Exception:          # noqa: BLE001
+    Image = ImageDraw = ImageFont = None
+    _HAVE_PIL = False
+
+try:
+    import structure_data as D
+except Exception:          # noqa: BLE001
+    D = None
+
+
+class StructureError(Exception):
+    """结构相关的错误（带 code，文案由界面层决定）。"""
+
+    def __init__(self, code, **detail):
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+# ---------------------------------------------------------------------------
+# 静态表
+# ---------------------------------------------------------------------------
+def _tables():
+    if D is None:
+        raise StructureError("no_data_table")
+    return D
+
+
+def element_radius(sym):
+    return _tables().RADII.get(sym, 1.40)
+
+
+def element_color(sym):
+    return _tables().COLORS.get(sym, (0xB0, 0xB0, 0xB8))
+
+
+def element_name_zh(sym):
+    return _tables().NAMES_ZH.get(sym, sym)
+
+
+# ---------------------------------------------------------------------------
+# CIF 词法
+# ---------------------------------------------------------------------------
+def _tokens(text):
+    """把 CIF 拆成 token；处理引号、分号块、注释。"""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "'" or ch == '"':
+            quote = ch
+            i += 1
+            buf = []
+            while i < n:
+                if text[i] == quote:
+                    if i + 1 < n and text[i + 1] == quote:
+                        buf.append(quote)
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                buf.append(text[i])
+                i += 1
+            out.append("".join(buf))
+            continue
+        if ch == ";" and (i == 0 or text[i - 1] == "\n"):
+            i += 1
+            buf = []
+            while i < n:
+                if text[i] == "\n" and i + 1 < n and text[i + 1] == ";":
+                    i += 2
+                    break
+                if text[i] == "\n" and i + 1 >= n:
+                    i += 1
+                    break
+                buf.append(text[i])
+                i += 1
+            out.append("".join(buf).strip("\n"))
+            continue
+        j = i
+        while j < n and text[j] not in " \t\r\n":
+            j += 1
+        out.append(text[i:j])
+        i = j
+    return out
+
+
+def _num(value):
+    """CIF 数字：支持 10.23(4)；. 与 ? 视为未知。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text in ("", ".", "?"):
+        return None
+    m = re.match(r"^([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)(\(\d+\))?$", text)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _blocks(tokens):
+    """切成 {name, items:[(tag, value)], loops:[(tags, rows)]}。"""
+    blocks, cur = [], None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low.startswith("data_"):
+            cur = {"name": tok[5:], "items": [], "loops": []}
+            blocks.append(cur)
+            i += 1
+            continue
+        if cur is None:
+            cur = {"name": "", "items": [], "loops": []}
+            blocks.append(cur)
+        if low == "loop_":
+            i += 1
+            tags = []
+            while i < len(tokens) and tokens[i].startswith("_"):
+                tags.append(tokens[i].lower())
+                i += 1
+            values = []
+            while i < len(tokens):
+                head = tokens[i].lower()
+                if head == "loop_" or head.startswith("data_") or head.startswith("_"):
+                    break
+                values.append(tokens[i])
+                i += 1
+            rows = []
+            if tags:
+                width = len(tags)
+                for start in range(0, len(values) - width + 1, width):
+                    rows.append(values[start:start + width])
+            cur["loops"].append((tags, rows))
+            continue
+        if tok.startswith("_"):
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("_"):
+                cur["items"].append((low, tokens[i + 1]))
+                i += 2
+            else:
+                cur["items"].append((low, ""))
+                i += 1
+            continue
+        i += 1
+    return blocks
+
+
+# ---------------------------------------------------------------------------
+# 对称操作
+# ---------------------------------------------------------------------------
+def _parse_axis(expr):
+    """把 'x-y'、'1/2+x'、'-y'、'2x' 解析成 (系数三元组, 常数)。"""
+    vec = [0.0, 0.0, 0.0]
+    const = 0.0
+    text = str(expr).strip().replace(" ", "")
+    if not text:
+        return vec, const
+    # 在 - 前加空格（但不在开头、也不在 e 指数后）
+    spaced = []
+    for idx, ch in enumerate(text):
+        if ch in "+-" and idx > 0 and text[idx - 1] not in "+-*/^":
+            spaced.append(" ")
+        spaced.append(ch)
+    for term in "".join(spaced).split():
+        if not term:
+            continue
+        sign = 1.0
+        if term[0] in "+-":
+            sign = -1.0 if term[0] == "-" else 1.0
+            term = term[1:]
+        if not term:
+            continue
+        lower = term.lower()
+        var = None
+        for letter in ("x", "y", "z"):
+            if letter in lower:
+                var = "xyz".index(letter)
+                break
+        if var is None:
+            if "/" in term:
+                a, b = term.split("/", 1)
+                try:
+                    const += sign * float(a) / float(b)
+                except (ValueError, ZeroDivisionError):
+                    pass
+            else:
+                try:
+                    const += sign * float(term)
+                except ValueError:
+                    pass
+            continue
+        coeff = lower.replace("x", "").replace("y", "").replace("z", "") or "1"
+        if coeff == "-":
+            coeff = "-1"
+        try:
+            value = float(coeff)
+        except ValueError:
+            if "/" in coeff:
+                a, b = coeff.split("/", 1)
+                value = float(a) / float(b)
+            else:
+                value = 1.0
+        vec[var] += sign * value
+    return vec, const
+
+
+def parse_symop(expr):
+    """'1/2+x,1/2-y,1/2+z' -> (3x3 整数旋转, 平移三元组)。"""
+    parts = str(expr).split(",")
+    if len(parts) != 3:
+        raise StructureError("bad_symop", expr=expr)
+    rot = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    trans = [0.0, 0.0, 0.0]
+    for row, part in enumerate(parts):
+        vec, const = _parse_axis(part)
+        for col in range(3):
+            rot[row][col] = int(round(vec[col]))
+        trans[row] = round(const, 10)
+    return rot, trans
+
+
+def decode_packed(op_text):
+    """解出 structure_data.SYMOPS 里的紧凑串。"""
+    digits = {"0": 0, "1": 1, "2": -1}
+    out = []
+    for chunk in str(op_text).split(";"):
+        if not chunk:
+            continue
+        body, _, tail = chunk.partition("|")
+        if len(body) != 9 or len(tail) != 3:
+            raise StructureError("bad_packed_op", text=chunk)
+        vals = [digits[c] for c in body]
+        rot = [vals[0:3], vals[3:6], vals[6:9]]
+        trans = [int(c, 16) / 12.0 for c in tail]
+        out.append((rot, trans))
+    return out
+
+
+def symops_for(it_number, alt=False):
+    """按 IT 号取对称操作；alt=True 取该群的另一种合法设置（例如原点选择 1）。"""
+    tables = _tables()
+    source = getattr(tables, "SYMOPS_ALT", {}) if alt else tables.SYMOPS
+    packed = source.get(int(it_number))
+    return decode_packed(packed) if packed else []
+
+
+def _overlap_score(cell, sites, ops, merge=False):
+    """用一组对称操作展开后，有多少对原子挤在一起（<0.5 Å）。
+
+    设置选错时（原点选择不对）同一 Wyckoff 位置会重复展开，原子成对叠在一起，
+    这个分数会明显变大。用它来挑设置比"猜"可靠。
+    """
+    probe = {"cell": cell, "sites": sites, "ops": ops}
+    atoms = expand(probe, merge_disorder=merge)
+    if len(atoms) < 2:
+        return 0
+    carts = [to_cart(cell, (a["fx"], a["fy"], a["fz"])) for a in atoms]
+    bad = 0
+    for i in range(len(carts)):
+        for j in range(i + 1, len(carts)):
+            dx = carts[i][0] - carts[j][0]
+            dy = carts[i][1] - carts[j][1]
+            dz = carts[i][2] - carts[j][2]
+            if dx * dx + dy * dy + dz * dz < 0.25:      # 0.5 Å
+                bad += 1
+    return bad
+
+
+# ---------------------------------------------------------------------------
+# 解析
+# ---------------------------------------------------------------------------
+_CIF_SUFFIX = (".cif", ".amc", ".txt", ".dat")
+_ELEMENT_FIX = {"wat": "O", "wat1": "O", "ow": "O", "o_w": "O"}
+
+
+def guess_element(label, type_symbol=""):
+    """从 _atom_site_type_symbol 或标签前缀取元素符号（AMCSD 的 CIF 常常只有标签）。"""
+    raw = str(type_symbol or "").strip()
+    raw = re.sub(r"\d.*$", "", raw)
+    if raw and raw[:1].isupper() and raw.capitalize() in _tables().RADII:
+        return raw.capitalize()
+    key = str(label or "").strip().lower()
+    if key in _ELEMENT_FIX:
+        return _ELEMENT_FIX[key]
+    base = re.sub(r"\d.*$", "", key)
+    if base in _ELEMENT_FIX:
+        return _ELEMENT_FIX[base]
+    if not base:
+        return ""
+    cand = base[:1].upper() + base[1:2].lower()
+    if cand in _tables().RADII:
+        return cand
+    if base[:1].upper() in _tables().RADII:
+        return base[:1].upper()
+    return ""
+
+
+def parse_cif(text):
+    """解析 CIF：晶胞 / 空间群 / 对称操作 / 原子位点。"""
+    if not text or not str(text).strip():
+        raise StructureError("empty_cif")
+    blocks = _blocks(_tokens(text))
+    best = None
+    for block in blocks:
+        has_cell = any(tag.startswith("_cell_length_a") for tag, _ in block["items"])
+        has_atoms = any(tag.startswith("_atom_site_") for tag, _ in block["items"]) \
+            or any(t.startswith("_atom_site_") for tags, _ in block["loops"] for t in tags)
+        score = (2 if has_cell else 0) + (2 if has_atoms else 0)
+        if score and (best is None or score > best[0]):
+            best = (score, block)
+    if best is None:
+        raise StructureError("not_a_cif")
+    block = best[1]
+
+    items = {}
+    for tag, value in block["items"]:
+        items.setdefault(tag, value)
+
+    cell = []
+    for tag in ("_cell_length_a", "_cell_length_b", "_cell_length_c",
+                "_cell_angle_alpha", "_cell_angle_beta", "_cell_angle_gamma"):
+        value = _num(items.get(tag))
+        if value is None:
+            raise StructureError("missing_cell", tag=tag)
+        cell.append(value)
+
+    sg_name = items.get("_symmetry_space_group_name_h-m") \
+        or items.get("_space_group_name_h-m_alt") or ""
+    it_number = _num(items.get("_symmetry_int_tables_number")
+                     or items.get("_space_group_it_number"))
+    it_number = int(it_number) if it_number else None
+
+    symops = []
+    for tags, rows in block["loops"]:
+        lowered = [t.lower() for t in tags]
+        for key in ("_space_group_symop_operation_xyz",
+                    "_symmetry_equiv_pos_as_xyz"):
+            if key in lowered:
+                idx = lowered.index(key)
+                for row in rows:
+                    expr = row[idx] if idx < len(row) else ""
+                    if expr:
+                        symops.append(expr)
+    for key in ("_space_group_symop_operation_xyz", "_symmetry_equiv_pos_as_xyz"):
+        if key in items and items[key]:
+            symops.append(items[key])
+
+    sites = []
+    for tags, rows in block["loops"]:
+        lowered = [t.lower() for t in tags]
+        if "_atom_site_fract_x" not in lowered:
+            continue
+        def col(name):
+            return lowered.index(name) if name in lowered else None
+
+        cx, cy, cz = col("_atom_site_fract_x"), col("_atom_site_fract_y"), col("_atom_site_fract_z")
+        clabel = col("_atom_site_label")
+        ctype = col("_atom_site_type_symbol")
+        cocc = col("_atom_site_occupancy")
+        cu = col("_atom_site_u_iso_or_equiv")
+        moment_cols = None
+        for triple in _MOMENT_TAGS:
+            if all(name in lowered for name in triple):
+                moment_cols = tuple(lowered.index(name) for name in triple)
+                break
+        for row in rows:
+            try:
+                fx = _num(row[cx]) if cx is not None else None
+                fy = _num(row[cy]) if cy is not None else None
+                fz = _num(row[cz]) if cz is not None else None
+            except IndexError:
+                continue
+            if fx is None or fy is None or fz is None:
+                continue
+            label = row[clabel] if clabel is not None and clabel < len(row) else ""
+            type_symbol = row[ctype] if ctype is not None and ctype < len(row) else ""
+            element = guess_element(label, type_symbol)
+            occ = _num(row[cocc]) if cocc is not None and cocc < len(row) else 1.0
+            uiso = _num(row[cu]) if cu is not None and cu < len(row) else None
+            moment = None
+            if moment_cols and max(moment_cols) < len(row):
+                vals = [_num(row[idx]) for idx in moment_cols]
+                if all(v is not None for v in vals):
+                    moment = tuple(float(v) for v in vals)
+            sites.append({
+                "label": label or (element or "X"),
+                "element": element or "X",
+                "fx": fx, "fy": fy, "fz": fz,
+                "occ": 1.0 if occ is None else float(occ),
+                "u": uiso,
+                "moment": moment,
+            })
+    if not sites:
+        raise StructureError("no_atoms")
+
+    warnings = []
+    if symops:
+        ops = []
+        for expr in symops:
+            try:
+                ops.append(parse_symop(expr))
+            except StructureError:
+                warnings.append("bad_symop:%s" % expr)
+        if not ops:
+            warnings.append("no_symmetry")
+    elif it_number:
+        candidates = [("default", symops_for(it_number))]
+        alt = symops_for(it_number, alt=True)
+        if alt:
+            candidates.append(("alt", alt))
+        best = None
+        for label, cand in candidates:
+            if not cand:
+                continue
+            score = _overlap_score(tuple(cell), sites, cand)
+            if best is None or score < best[0]:
+                best = (score, label, cand)
+        if best is None:
+            warnings.append("no_symmetry")
+            ops = [([[1, 0, 0], [0, 1, 0], [0, 0, 1]], [0.0, 0.0, 0.0])]
+        else:
+            if best[1] == "alt":
+                warnings.append("alt_setting")
+            ops = best[2]
+    else:
+        warnings.append("no_symmetry")
+        ops = []
+
+    if not ops:
+        ops = [([[1, 0, 0], [0, 1, 0], [0, 0, 1]], [0.0, 0.0, 0.0])]
+
+    name = (items.get("_chemical_name_mineral")
+            or items.get("_chemical_name_common")
+            or items.get("_chemical_name_systematic")
+            or block["name"] or "")
+    if str(name).strip().lower() in ("global", "data_global"):
+        name = ""
+    return {
+        "name": str(name).strip(),
+        "cell": tuple(cell),
+        "sg_name": str(sg_name).strip(),
+        "it_number": it_number,
+        "sites": sites,
+        "ops": ops,
+        "warnings": warnings,
+    }
+
+
+def parse_structure(src):
+    if "\n" in src or src.lstrip().startswith("data_"):
+        text = src
+    else:
+        if not os.path.isfile(src):
+            raise StructureError("missing_file", path=src)
+        with open(src, "rb") as fh:
+            raw = fh.read(4 * 1048576)
+        for enc in ("utf-8-sig", "utf-8", "gbk", "latin-1"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            text = raw.decode("utf-8", "ignore")
+    st = parse_cif(text)
+    st["source"] = "" if "\n" in src else src
+    return st
+
+
+# ---------------------------------------------------------------------------
+# 对称展开 / 晶胞
+# ---------------------------------------------------------------------------
+def cell_matrix(cell):
+    a, b, c, alpha, beta, gamma = [float(v) for v in cell]
+    al, be, ga = [math.radians(v) for v in (alpha, beta, gamma)]
+    cos_al, cos_be, cos_ga = math.cos(al), math.cos(be), math.cos(ga)
+    sin_ga = math.sin(ga)
+    ax = a
+    bx, by = b * cos_ga, b * sin_ga
+    cx = c * cos_be
+    cy = c * (cos_al - cos_be * cos_ga) / (sin_ga if abs(sin_ga) > 1e-12 else 1e-12)
+    cz2 = c * c - cx * cx - cy * cy
+    cz = math.sqrt(cz2) if cz2 > 0 else 0.0
+    return ((ax, 0.0, 0.0), (bx, by, 0.0), (cx, cy, cz))
+
+
+def cell_volume(cell):
+    m = cell_matrix(cell)
+    (ax, _, _), (bx, by, _), (cx, cy, cz) = m
+    return abs(ax * by * cz)
+
+
+def _wrap(v):
+    v = v - math.floor(v)
+    return 0.0 if v > 0.99999 else v
+
+
+def expand(st, max_atoms=3000, merge_disorder=True):
+    """按对称操作展开位点，并按坐标去重。
+
+    merge_disorder：同一坐标上的多个物种（例如堇青石通道里的 Wat/Li/Na/Ca/K，
+    占位度 0.48/0.12/0.10/0.03/0.02）只保留占位度最高的那个物种，
+    其余记进 alts。不合并的话，同一个点上会叠五个球、成键数也会翻几倍，
+    看起来像一坨、统计也不对。
+    """
+    raw = []
+    seen = set()
+    for site in st["sites"]:
+        f = (site["fx"], site["fy"], site["fz"])
+        for rot, trans in st["ops"]:
+            g = [
+                rot[i][0] * f[0] + rot[i][1] * f[1] + rot[i][2] * f[2] + trans[i]
+                for i in range(3)
+            ]
+            g = [_wrap(v) for v in g]
+            key = (site["element"], round(g[0], 4) % 1, round(g[1], 4) % 1, round(g[2], 4) % 1)
+            if key in seen:
+                continue
+            seen.add(key)
+            raw.append(dict(site, fx=g[0], fy=g[1], fz=g[2]))
+    if not merge_disorder:
+        return raw[:max_atoms]
+
+    by_pos = {}
+    order = []
+    for atom in raw:
+        key = (round(atom["fx"], 3) % 1, round(atom["fy"], 3) % 1, round(atom["fz"], 3) % 1)
+        if key not in by_pos:
+            by_pos[key] = dict(atom, alts=[])
+            order.append(key)
+            continue
+        host = by_pos[key]
+        if atom["occ"] > host["occ"]:
+            atom = dict(atom, alts=host.get("alts", []) + [(host["element"], host["occ"])])
+            by_pos[key] = atom
+        else:
+            host.setdefault("alts", []).append((atom["element"], atom["occ"]))
+    return [by_pos[key] for key in order][:max_atoms]
+
+
+def to_cart(cell, frac):
+    m = cell_matrix(cell)
+    return (
+        m[0][0] * frac[0] + m[1][0] * frac[1] + m[2][0] * frac[2],
+        m[0][1] * frac[0] + m[1][1] * frac[1] + m[2][1] * frac[2],
+        m[0][2] * frac[0] + m[1][2] * frac[1] + m[2][2] * frac[2],
+    )
+
+
+# 阴离子（用于默认成键规则）：只把"金属/半金属 ↔ 阴离子"算作键。
+# 只用半径和判据会把 Zr–Si(2.99 Å)、Ca–O(3.0 Å 次近邻) 这种也算进来：
+# 实测锆石 Si 配位数虚高到 5、方解石 Ca 虚高到 8。按"一阴一阳"过滤后回到 4 / 6。
+ANIONS = frozenset(("O", "F", "Cl", "Br", "I", "S", "Se", "Te", "N", "P", "As"))
+
+
+def _pair_bonds(a, b, rule):
+    if rule == "all":
+        return True
+    if rule == "anion":
+        return (a["element"] in ANIONS) != (b["element"] in ANIONS)
+    return True
+
+
+def build_model(st, bond_scale=1.12, padding=0.15, max_images=1, merge_disorder=True,
+                bond_rule="anion"):
+    """展开 + 成键。返回原子（带笛卡尔坐标）、键表、无序位点与化学计量。"""
+    atoms = expand(st, merge_disorder=merge_disorder)
+    cell = st["cell"]
+    lengths = [float(cell[0]), float(cell[1]), float(cell[2])]
+    for atom in atoms:
+        atom["cart"] = to_cart(cell, (atom["fx"], atom["fy"], atom["fz"]))
+        atom["r"] = element_radius(atom["element"])
+        atom.setdefault("moment", None)
+    shifts = []
+    for i in range(-max_images, max_images + 1):
+        for j in range(-max_images, max_images + 1):
+            for k in range(-max_images, max_images + 1):
+                shifts.append((i, j, k))
+    m = cell_matrix(cell)
+    vec = [(m[0][0] * s[0] + m[1][0] * s[1] + m[2][0] * s[2],
+            m[0][1] * s[0] + m[1][1] * s[1] + m[2][1] * s[2],
+            m[0][2] * s[0] + m[1][2] * s[1] + m[2][2] * s[2]) for s in shifts]
+    bonds = []
+    n = len(atoms)
+    for i in range(n):
+        ai = atoms[i]
+        for j in range(i + 1, n):
+            aj = atoms[j]
+            if not _pair_bonds(ai, aj, bond_rule):
+                continue
+            cutoff = bond_scale * (ai["r"] + aj["r"]) + padding
+            best = None
+            best_shift = (0, 0, 0)
+            for idx, vec_shift in enumerate(vec):
+                dx = aj["cart"][0] + vec_shift[0] - ai["cart"][0]
+                dy = aj["cart"][1] + vec_shift[1] - ai["cart"][1]
+                dz = aj["cart"][2] + vec_shift[2] - ai["cart"][2]
+                d = math.sqrt(dx * dx + dy * dy + dz * dz)
+                if d <= cutoff and (best is None or d < best):
+                    best = d
+                    best_shift = shifts[idx]
+            if best is not None and best > 0.4:
+                # image=True 的键是靠某个周期像才连上的：统计配位要用它，
+                # 但画线不能把它画成"从晶胞这头穿到那头"的长棍，所以渲染时跳过。
+                bonds.append({"i": i, "j": j, "d": best,
+                              "shift": best_shift,
+                              "image": best_shift != (0, 0, 0)})
+    # 无序位点（堇青石 T 位 Si/Al 互代、通道里的水与碱金属）：画图只画占位度最高的那个，
+    # 但要把"这一窝里还有谁"一并带出去，否则信息面板会把 Si0.56Al0.44 说成纯 Si。
+    mixed = []
+    for atom in atoms:
+        alts = atom.get("alts") or []
+        if not alts:
+            continue
+        species = [(atom["element"], round(atom["occ"], 3))]
+        species += [(sym, round(occ, 3)) for sym, occ in alts]
+        species.sort(key=lambda item: -item[1])
+        mixed.append({
+            "frac": (round(atom["fx"], 4), round(atom["fy"], 4), round(atom["fz"], 4)),
+            "label": atom.get("label", ""),
+            "species": species,
+        })
+
+    # 化学计量按"占位度加权"统计（不合并），和 CIF 的 _chemical_formula_sum 对得上
+    chemistry = {}
+    for atom in expand(st, merge_disorder=False):
+        chemistry[atom["element"]] = round(chemistry.get(atom["element"], 0.0) + atom["occ"], 2)
+
+    return {
+        "cell": cell,
+        "cell_matrix": cell_matrix(cell),
+        "volume": cell_volume(cell),
+        "atoms": atoms,
+        "bonds": bonds,
+        "mixed": mixed,
+        "chemistry": chemistry,
+        "sg_name": st.get("sg_name", ""),
+        "it_number": st.get("it_number"),
+        "name": st.get("name", ""),
+        "warnings": st.get("warnings", []),
+        "source": st.get("source", ""),
+    }
+
+
+def supercell(model, reps=(2, 1, 1), bond_scale=1.15, padding=0.3):
+    """按 (na, nb, nc) 扩胞：原子与晶胞一起放大，键重新算。
+
+    输入是 build_model() 的产物（原子已展开），所以扩胞时用恒等操作，
+    不会把对称操作再套一遍导致重复原子。
+    """
+    na, nb, nc = [max(1, int(v)) for v in reps]
+    cell = model["cell"]
+    new_cell = (float(cell[0]) * na, float(cell[1]) * nb, float(cell[2]) * nc,
+                float(cell[3]), float(cell[4]), float(cell[5]))
+    sites = []
+    for i in range(na):
+        for j in range(nb):
+            for k in range(nc):
+                for atom in model["atoms"]:
+                    sites.append({
+                        "label": atom.get("label", atom["element"]),
+                        "element": atom["element"],
+                        "fx": (atom["fx"] + i) / float(na),
+                        "fy": (atom["fy"] + j) / float(nb),
+                        "fz": (atom["fz"] + k) / float(nc),
+                        "occ": atom.get("occ", 1.0),
+                        "u": atom.get("u"),
+                    })
+    st = {
+        "name": model.get("name", ""),
+        "cell": new_cell,
+        "sg_name": model.get("sg_name", ""),
+        "it_number": model.get("it_number"),
+        "sites": sites,
+        "ops": [([[1, 0, 0], [0, 1, 0], [0, 0, 1]], [0.0, 0.0, 0.0])],
+        "warnings": list(model.get("warnings", [])),
+        "source": model.get("source", ""),
+    }
+    out = build_model(st, bond_scale=bond_scale, padding=padding, merge_disorder=False)
+    out["reps"] = (na, nb, nc)
+    return out
+
+
+def polyhedra(model, max_cn=8):
+    """每个中心原子的配位多面体（凸包三角面）。
+
+    小配位数（3–8）直接暴力求凸包：对每个三元组，若其余所有点都在同一侧，
+    它就是一个外表面。比通用凸包算法短、也不会在退化构型上崩。
+    """
+    atoms = model["atoms"]
+    m = model["cell_matrix"]
+
+    def shifted(index, shift):
+        base = atoms[index]["cart"]
+        s = shift or (0, 0, 0)
+        return (base[0] + m[0][0] * s[0] + m[1][0] * s[1] + m[2][0] * s[2],
+                base[1] + m[0][1] * s[0] + m[1][1] * s[1] + m[2][1] * s[2],
+                base[2] + m[0][2] * s[0] + m[1][2] * s[1] + m[2][2] * s[2])
+
+    neighbours = {i: [] for i in range(len(atoms))}
+    for bond in model["bonds"]:
+        shift = bond.get("shift") or (0, 0, 0)
+        neighbours[bond["i"]].append(shifted(bond["j"], shift))
+        neighbours[bond["j"]].append(shifted(bond["i"], (-shift[0], -shift[1], -shift[2])))
+
+    out = []
+    for index, atom in enumerate(atoms):
+        if atom["element"] in ANIONS:
+            continue
+        pts = neighbours[index]
+        if not (3 <= len(pts) <= max_cn):
+            continue
+        centre = atom["cart"]
+        faces = []
+        n = len(pts)
+        for i in range(n):
+            for j in range(i + 1, n):
+                for k in range(j + 1, n):
+                    a, b, c = pts[i], pts[j], pts[k]
+                    u = [b[t] - a[t] for t in range(3)]
+                    v = [c[t] - a[t] for t in range(3)]
+                    normal = [u[1] * v[2] - u[2] * v[1],
+                              u[2] * v[0] - u[0] * v[2],
+                              u[0] * v[1] - u[1] * v[0]]
+                    nn = math.sqrt(sum(t * t for t in normal)) or 1.0
+                    normal = [t / nn for t in normal]
+                    d = sum(normal[t] * a[t] for t in range(3))
+                    side = None
+                    ok = True
+                    for idx2 in range(n):
+                        if idx2 in (i, j, k):
+                            continue
+                        val = sum(normal[t] * pts[idx2][t] for t in range(3)) - d
+                        if abs(val) < 1e-6:
+                            continue
+                        s = 1 if val > 0 else -1
+                        if side is None:
+                            side = s
+                        elif side != s:
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                    # 让法向朝外（远离中心）
+                    if sum(normal[t] * (a[t] - centre[t]) for t in range(3)) < 0:
+                        a, c = c, a
+                    faces.append((a, b, c))
+        if faces:
+            out.append({"index": index, "element": atom["element"], "faces": faces,
+                        "cn": len(pts)})
+    return out
+
+
+def element_counts(model):
+    counts = {}
+    for atom in model["atoms"]:
+        counts[atom["element"]] = counts.get(atom["element"], 0) + 1
+    return counts
+
+
+def coordination(model):
+    """配位数统计：{元素: {邻居元素: 次数}}，以及每个原子的邻居数。"""
+    per_atom = [0] * len(model["atoms"])
+    detail = {}
+    for bond in model["bonds"]:
+        per_atom[bond["i"]] += 1
+        per_atom[bond["j"]] += 1
+        a, b = model["atoms"][bond["i"]], model["atoms"][bond["j"]]
+        detail.setdefault(a["element"], {}).setdefault(b["element"], 0)
+        detail[a["element"]][b["element"]] += 1
+        detail.setdefault(b["element"], {}).setdefault(a["element"], 0)
+        detail[b["element"]][a["element"]] += 1
+    stats = {}
+    for atom, count in zip(model["atoms"], per_atom):
+        stats.setdefault(atom["element"], []).append(count)
+    summary = {}
+    for sym, counts in stats.items():
+        summary[sym] = {
+            "min": min(counts),
+            "max": max(counts),
+            "mean": round(sum(counts) / float(len(counts)), 2),
+        }
+    return {"per_atom": per_atom, "by_element": summary, "pairs": detail}
+
+
+# ---------------------------------------------------------------------------
+# 渲染
+# ---------------------------------------------------------------------------
+def _font(size):
+    fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    for name in ("msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc", "arial.ttf"):
+        try:
+            return ImageFont.truetype(os.path.join(fonts_dir, name), size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default()
+    except Exception:
+        return None
+
+
+def _rotate(point, yaw, pitch):
+    x, y, z = point
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    x, z = x * cy + z * sy, -x * sy + z * cy
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    y, z = y * cp - z * sp, y * sp + z * cp
+    return x, y, z
+
+
+# 投影不在模块级做：比例要按"旋转后的包围盒"定，见 render_structure 里的 project()。
+
+
+def render_structure(path, model, title="", opts=None, return_geometry=False):
+    """球棍模型渲染。opts: width/height/yaw/pitch/zoom/style/bg/supersample。"""
+    if not _HAVE_PIL:
+        raise StructureError("no_pillow")
+    opts = dict(opts or {})
+    width = int(opts.get("width") or 900)
+    height = int(opts.get("height") or 720)
+    scale_up = max(1, int(opts.get("supersample") or 2))
+    W, H = width * scale_up, height * scale_up
+    yaw = float(opts.get("yaw", math.radians(25)))
+    pitch = float(opts.get("pitch", math.radians(18)))
+    zoom = float(opts.get("zoom", 1.0))
+    pan_x = float(opts.get("pan_x", 0.0))       # 画布像素，正值向右
+    pan_y = float(opts.get("pan_y", 0.0))       # 画布像素，正值向下
+    perspective = bool(opts.get("perspective", True))
+    style = str(opts.get("style") or "ball")
+    bg = opts.get("bg") or (18, 22, 30)
+
+    img = Image.new("RGB", (W, H), bg)
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    atoms = model["atoms"]
+    if not atoms:
+        raise StructureError("no_atoms")
+
+    # ---------------- 版面：先给文字留位，再把结构塞进剩下的区域 ----------------
+    # 以前文字是"画完结构再往上压"，图例必然盖住右上角的原子。现在反过来：
+    # 标题带 / 图例带 / 信息带先占好位置，结构只往 plot 矩形里放，天然不遮挡。
+    pad = float(opts.get("pad", 16))
+    title_text = str(opts.get("title_text") or title or "")
+    show_info = bool(opts.get("show_info", True))
+    legend_pos = str(opts.get("legend", "right")).lower()
+    counts = element_counts(model) if model.get("atoms") else {}
+
+    f_size_title = max(12, int(height / 30))
+    f_size_note = max(9, int(height / 52))
+    title_band = (f_size_title * 2.2) if title_text else 0.0
+    info_band = (f_size_note * 2.2) if show_info else 0.0
+    row_h = f_size_note * 1.9
+    legend_w = 132.0 if (legend_pos == "right" and counts) else 0.0
+    legend_band = (row_h * len(counts) + 6) if (legend_pos in ("top", "bottom") and counts) else 0.0
+
+    plot_x0, plot_y0 = pad, pad + title_band
+    plot_x1, plot_y1 = width - pad - legend_w, height - pad - info_band
+    if legend_band:
+        if legend_pos == "top":
+            plot_y0 += legend_band
+        elif legend_pos == "bottom":
+            plot_y1 -= legend_band
+    plot_x1 = max(plot_x0 + 120, plot_x1)
+    plot_y1 = max(plot_y0 + 90, plot_y1)
+
+    # 投影用超采样坐标，版面用最终坐标：只在这里乘/除 scale_up
+    cx = (plot_x0 + plot_x1) / 2.0 * scale_up
+    cy = (plot_y0 + plot_y1) / 2.0 * scale_up
+    plot_w = (plot_x1 - plot_x0) * scale_up
+    plot_h = (plot_y1 - plot_y0) * scale_up
+
+    m = model["cell_matrix"]
+    corners = [(m[0][0] * i + m[1][0] * j + m[2][0] * k,
+                m[0][1] * i + m[1][1] * j + m[2][1] * k,
+                m[0][2] * i + m[1][2] * j + m[2][2] * k)
+               for i in (0, 1) for j in (0, 1) for k in (0, 1)]
+    pts = [_rotate(a["cart"], yaw, pitch) for a in atoms]
+    pts += [_rotate(c, yaw, pitch) for c in corners]
+    # 以旋转后包围盒的中心为原点，否则晶胞从原点长出来、整幅图会偏到右上角
+    mid_x = (max(p[0] for p in pts) + min(p[0] for p in pts)) / 2.0
+    mid_y = (max(p[1] for p in pts) + min(p[1] for p in pts)) / 2.0
+    span_x = (max(p[0] for p in pts) - min(p[0] for p in pts)) / 2.0 or 1.0
+    span_y = (max(p[1] for p in pts) - min(p[1] for p in pts)) / 2.0 or 1.0
+    max_z = max(abs(p[2]) for p in pts) or 1.0
+    # 0.92：留一点边，别让球贴着框
+    scale = (min(plot_w / (2.0 * span_x), plot_h / (2.0 * span_y)) * 0.92) * zoom
+
+    def project(point):
+        x, y, z = _rotate(point, yaw, pitch)
+        persp = (1.0 / (1.0 + z / (2.4 * max_z))) if perspective else 1.0
+        return (cx + pan_x * scale_up + (x - mid_x) * scale * persp,
+                cy + pan_y * scale_up - (y - mid_y) * scale * persp, -z)
+
+    # 晶胞框（先画，压在最底）
+    if opts.get("show_cell", True):
+        scr = [project(c) for c in corners]
+        edges = []
+        for a in range(8):
+            for b in range(a + 1, 8):
+                diff = sum(1 for t in range(3) if ((a >> t) & 1) != ((b >> t) & 1))
+                if diff == 1:
+                    edges.append((a, b))
+        for a, b in edges:
+            draw.line([scr[a][0], scr[a][1], scr[b][0], scr[b][1]],
+                      fill=(90, 104, 126, 150), width=max(1, scale_up // 2 + 1))
+
+    # 键：按中点深度排序，先画远后画近
+    bond_list = []
+    for bond in model["bonds"]:
+        if bond.get("image"):
+            continue                     # 跨周期像的键只进统计，不画（见 build_model 注释）
+        sa = project(atoms[bond["i"]]["cart"])
+        sb = project(atoms[bond["j"]]["cart"])
+        bond_list.append(((sa[2] + sb[2]) * 0.5, sa, sb, atoms[bond["i"]], atoms[bond["j"]]))
+    bond_list.sort(key=lambda item: -item[0])
+    for _depth, sa, sb, a1, a2 in bond_list:
+        mid = ((sa[0] + sb[0]) * 0.5, (sa[1] + sb[1]) * 0.5)
+        w = max(2, int(2.6 * scale_up))
+        draw.line([sa[0], sa[1], mid[0], mid[1]],
+                  fill=element_color(a1["element"]) + (255,), width=w)
+        draw.line([mid[0], mid[1], sb[0], sb[1]],
+                  fill=element_color(a2["element"]) + (255,), width=w)
+
+    # 配位多面体（style=poly）：先画半透明面，再画球，才有"包在原子外面"的层次
+    poly_faces = 0
+    if style == "poly":
+        for shape in polyhedra(model):
+            for face in shape["faces"]:
+                scr3 = [project(p) for p in face]
+                color = element_color(shape["element"])
+                draw.polygon([(p[0], p[1]) for p in scr3],
+                             fill=color + (60,), outline=color + (150,))
+                poly_faces += 1
+
+    # 原子：按深度从远到近
+    screen = []
+    for index, atom in enumerate(atoms):
+        sx, sy, depth = project(atom["cart"])
+        if style == "spacefill":
+            visual = atom["r"] * 1.9
+        elif style == "wire":
+            visual = atom["r"] * 0.22      # 线框：只留小点，靠键线看结构
+        else:
+            visual = atom["r"]
+        rad = max(1.2 * scale_up, visual * scale * 0.46)
+        screen.append((depth, index, sx, sy, rad, atom))
+    screen.sort(key=lambda item: -item[0])
+    for depth, index, sx, sy, rad, atom in screen:
+        color = element_color(atom["element"])
+        alpha = 255 if atom["occ"] >= 0.95 else 150
+        fade = max(0.45, min(1.0, (depth + max_z) / (2.0 * max_z)))
+        shade = tuple(int(c * fade) for c in color)
+        draw.ellipse([sx - rad, sy - rad, sx + rad, sy + rad],
+                     fill=shade + (alpha,), outline=(20, 24, 32, 120))
+        # 高光
+        hi = (min(255, int(shade[0] + (255 - shade[0]) * 0.55)),
+              min(255, int(shade[1] + (255 - shade[1]) * 0.55)),
+              min(255, int(shade[2] + (255 - shade[2]) * 0.55)))
+        rr = rad * 0.55
+        draw.ellipse([sx - rr - rad * 0.18, sy - rr - rad * 0.18,
+                      sx + rr - rad * 0.18, sy + rr - rad * 0.18],
+                     fill=hi + (150,))
+
+    # ---------------- 文字层（降采样后再画，保证清晰；位置全在预留带里） ----------------
+    img = img.resize((width, height), Image.LANCZOS)
+    draw = ImageDraw.Draw(img, "RGBA")
+    f_title = _font(f_size_title)
+    f_note = _font(f_size_note)
+    boxes = {"plot": (round(plot_x0), round(plot_y0), round(plot_x1), round(plot_y1)),
+             "title": None, "legend": None, "info": None}
+
+    if title_text:
+        tx = pad if str(opts.get("title_align", "left")) != "center" else width / 2.0
+        anchor = "la" if str(opts.get("title_align", "left")) != "center" else "ma"
+        draw.text((tx, pad + f_size_title * 0.15), title_text, font=f_title,
+                  fill=opts.get("title_color") or (238, 242, 248), anchor=anchor)
+        boxes["title"] = (round(pad), round(pad), round(width - pad),
+                          round(pad + title_band))
+
+    drawn_bonds = sum(1 for b in model["bonds"] if not b.get("image"))
+    info_text = str(opts.get("info_text") or "") or "%s  ·  %d 原子  ·  %d 键（晶胞内，另 %d 条跨周期像）" % (
+        model.get("sg_name") or ("IT %s" % model["it_number"] if model.get("it_number") else ""),
+        len(atoms), drawn_bonds, len(model["bonds"]) - drawn_bonds)
+    if show_info:
+        iy = height - pad - f_size_note * 1.25
+        draw.text((pad, iy), info_text, font=f_note,
+                  fill=opts.get("info_color") or (150, 162, 180))
+        boxes["info"] = (round(pad), round(height - pad - info_band),
+                         round(width - pad), round(height - pad))
+
+    if counts and legend_pos != "none":
+        ordered = sorted(counts, key=lambda s: (-counts[s], s))
+        if legend_pos == "inside":
+            lx, ly = plot_x1 - 120, plot_y0 + 8
+        elif legend_pos in ("top", "bottom"):
+            lx = plot_x0
+            ly = (plot_y0 - legend_band + 2) if legend_pos == "top" else (plot_y1 + 4)
+        else:      # right
+            lx, ly = plot_x1 + 10, plot_y0 + 2
+        lw = 0.0
+        for idx, sym in enumerate(ordered):
+            yy = ly + idx * row_h
+            color = element_color(sym)
+            draw.rectangle([lx, yy + row_h * 0.22, lx + f_size_note, yy + row_h * 0.78],
+                           fill=color)
+            label = "%s %d" % (sym, counts[sym])
+            draw.text((lx + f_size_note + 6, yy), label, font=f_note,
+                      fill=opts.get("legend_color") or (214, 222, 234))
+            try:
+                lw = max(lw, draw.textlength(label, font=f_note) + f_size_note + 8)
+            except Exception:
+                lw = max(lw, 9.0 * len(label))
+        boxes["legend"] = (round(lx), round(ly), round(lx + lw),
+                           round(ly + row_h * len(ordered)))
+
+    if path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        img.save(path)
+
+    if return_geometry:
+        # 坐标按"最终画布"回传：超采样只是抗锯齿手段，调用方（对话框命中测试、
+        # 报告排版）拿到的必须是 width×height 坐标系里的像素。
+        final = [{"index": item[1], "element": item[5]["element"],
+                  "x": item[2] / float(scale_up),
+                  "y": item[3] / float(scale_up),
+                  "r": item[4] / float(scale_up),
+                  "depth": item[0]} for item in screen]
+        if final:
+            model_box = (round(min(a["x"] - a["r"] for a in final)),
+                         round(min(a["y"] - a["r"] for a in final)),
+                         round(max(a["x"] + a["r"] for a in final)),
+                         round(max(a["y"] + a["r"] for a in final)))
+        else:
+            model_box = None
+        return {
+            "atoms": final,
+            "image": img,
+            "bonds": len(model["bonds"]),
+            "counts": counts,
+            "width": width,
+            "height": height,
+            "boxes": boxes,
+            "model_box": model_box,
+        }
+
+    return path
+
+
+# ---------------------------------------------------------------------------
+# 三视图 / 正交投影
+# ---------------------------------------------------------------------------
+# 三视图必须用正交投影：带透视时"沿 a 轴看"的两条平行棱会画成斜的，
+# 量出来的面就不是矩形了。所以三视图一律 perspective=False。
+VIEW_C = (0.0, 0.0)                    # 沿 c 轴（看 a-b 面）
+VIEW_B = (0.0, math.pi / 2.0)          # 沿 b 轴（看 a-c 面）
+VIEW_A = (math.pi / 2.0, 0.0)          # 沿 a 轴（看 c-b 面）
+
+
+def axis_hints(cell, yaw, pitch):
+    """这个视角下，横轴/纵轴最接近哪条晶轴（用来在图注里写清"横 a 纵 b"）。"""
+    m = cell_matrix(cell)
+    vectors = {"a": (m[0][0], m[0][1], m[0][2]),
+               "b": (m[1][0], m[1][1], m[1][2]),
+               "c": (m[2][0], m[2][1], m[2][2])}
+    best_h = ("", -1.0)
+    best_v = ("", -1.0)
+    for name, vec in vectors.items():
+        x, y, _z = _rotate(vec, yaw, pitch)
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        if abs(x) / norm > best_h[1]:
+            best_h = (name, abs(x) / norm)
+        if abs(y) / norm > best_v[1]:
+            best_v = (name, abs(y) / norm)
+    return best_h[0], best_v[0]
+
+
+def render_three_views(path, model, titles=None, opts=None, gap=18, label_h=34,
+                       save=True):
+    """把沿 a / b / c 三个方向的正交投影拼成一张图（左→右：a、b、c）。
+
+    titles：三个面板的标题（双语由调用方给）；缺省用 "a / b / c 轴"。
+    返回 {"image": img, "panels": [...], "path": path}。
+    """
+    if not _HAVE_PIL:
+        raise StructureError("no_pillow")
+    opts = dict(opts or {})
+    width = int(opts.get("panel_width") or opts.get("width") or 520)
+    height = int(opts.get("panel_height") or opts.get("height") or 460)
+    bg = opts.get("bg") or (18, 22, 30)
+    views = [(VIEW_A, "a"), (VIEW_B, "b"), (VIEW_C, "c")]
+    if titles is None:
+        titles = ["%s 轴" % name for _v, name in views]
+
+    panels = []
+    total_w = width * len(views) + gap * (len(views) + 1)
+    total_h = height + label_h + gap * 2
+    canvas = Image.new("RGB", (total_w, total_h), bg)
+    for idx, ((yaw, pitch), axis) in enumerate(views):
+        sub_opts = dict(opts)
+        sub_opts.update({"width": width, "height": height, "yaw": yaw, "pitch": pitch,
+                         "zoom": float(opts.get("zoom", 1.0)), "perspective": False,
+                         "pan_x": 0.0, "pan_y": 0.0})
+        sub_opts.pop("panel_width", None)
+        sub_opts.pop("panel_height", None)
+        res = render_structure(None, model, title="", opts=sub_opts, return_geometry=True)
+        img = res["image"]
+        h_label, v_label = axis_hints(model["cell"], yaw, pitch)
+        x0 = gap + idx * (width + gap)
+        y0 = gap
+        canvas.paste(img, (x0, y0))
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        draw.rectangle([x0, y0, x0 + width - 1, y0 + height - 1],
+                       outline=(70, 82, 100, 160))
+        f_lab = _font(max(12, int(height / 34)))
+        label = "%s  ·  横 %s、纵 %s" % (titles[idx], h_label, v_label)
+        draw.text((x0 + 10, y0 + height + 8), label, font=f_lab, fill=(210, 220, 234))
+        panels.append({"axis": axis, "x": x0, "y": y0, "width": width, "height": height,
+                       "horizontal": h_label, "vertical": v_label})
+
+    if save and path:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        canvas.save(path)
+    return {"image": canvas, "panels": panels, "path": path, "width": total_w,
+            "height": total_h}
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# 体数据（CUBE / XSF / grd）：切片与等值面
+# ---------------------------------------------------------------------------
+# 用途：把 DFT 算出来的电子密度 / ELF / 差分电荷密度画成图。**只做显示，不做计算**——
+# 从第一性原理算这些是 DFT 程序的事，任何可视化软件都不算。
+BOHR = 0.529177210903
+
+
+def _volume_dict(origin, axes, shape, values, unit="angstrom", warnings=None):
+    return {"origin": tuple(float(v) for v in origin),
+            "axes": tuple(tuple(float(v) for v in axis) for axis in axes),
+            "shape": tuple(int(v) for v in shape),
+            "values": list(values),
+            "unit": unit,
+            "warnings": list(warnings or [])}
+
+
+def parse_cube_text(text):
+    """Gaussian CUBE：2 行注释 + 1 行 (原子数, 原点) + 原子行 + 3×行(格点数, 轴矢量) + 数据。"""
+    lines = str(text).splitlines()
+    if len(lines) < 6:
+        raise StructureError("bad_cube")
+    # 单位：CUBE 默认是 bohr；作者常在开头两行注释里写一句 ANGSTROM。
+    # 之前只在第 3 行找单位，注释里写的根本不认，结果整幅图的尺度差 1.89 倍。
+    head_text = "\n".join(lines[:3]).upper()
+    unit = "angstrom" if ("ANGSTROM" in head_text or "ANGSTROMS" in head_text) else "bohr"
+    try:
+        parts = lines[2].split()
+        natoms = int(parts[0])
+        origin = [float(v) for v in parts[1:4]]
+    except (ValueError, IndexError):
+        raise StructureError("bad_cube")
+    idx = 3 + max(0, natoms)
+    axes, shape = [], []
+    for k in range(3):
+        if idx + k >= len(lines):
+            raise StructureError("bad_cube")
+        row = lines[idx + k].split()
+        if len(row) >= 4:
+            if row[0].upper().startswith("ANGSTROM"):
+                unit = "angstrom"
+                row = row[1:]
+        try:
+            n = abs(int(float(row[0])))
+            vec = [float(v) for v in row[1:4]]
+        except (ValueError, IndexError):
+            raise StructureError("bad_cube")
+        shape.append(n)
+        axes.append(vec)
+    body = " ".join(lines[idx + 3:]).split()
+    values = []
+    for token in body:
+        try:
+            values.append(float(token))
+        except ValueError:
+            continue
+    expected = shape[0] * shape[1] * shape[2]
+    if len(values) < expected:
+        raise StructureError("bad_cube_data", got=len(values), want=expected)
+    scale = 1.0 if unit == "angstrom" else BOHR
+    return _volume_dict([v * scale for v in origin],
+                        [[v * scale for v in axis] for axis in axes],
+                        shape, values[:expected], unit)
+
+
+def parse_xsf_text(text):
+    """XSF 的 BEGIN_DATAGRID_3D 段（origin + 3 个晶格矢量 + 3 个格点数 + 数据）。"""
+    lines = [ln.strip() for ln in str(text).splitlines()]
+    start = None
+    for i, line in enumerate(lines):
+        if line.upper().startswith("BEGIN_DATAGRID_3D"):
+            start = i
+            break
+    if start is None:
+        raise StructureError("bad_xsf")
+    try:
+        origin = [float(v) for v in lines[start + 1].split()[:3]]
+        shape = [int(v) for v in lines[start + 2].split()[:3]]
+        axes = [[float(v) for v in lines[start + 3 + k].split()[:3]] for k in range(3)]
+    except (ValueError, IndexError):
+        raise StructureError("bad_xsf")
+    body = []
+    for line in lines[start + 6:]:
+        if line.upper().startswith("END_DATAGRID_3D"):
+            break
+        body.extend(line.split())
+    values = []
+    for token in body:
+        try:
+            values.append(float(token))
+        except ValueError:
+            continue
+    expected = shape[0] * shape[1] * shape[2]
+    if len(values) < expected:
+        raise StructureError("bad_xsf_data", got=len(values), want=expected)
+    # XSF 的轴矢量已经乘过格点数，单格步长要除回去
+    steps = [[axis[t] / max(1, shape[t]) for t in range(3)] for axis in axes]
+    return _volume_dict(origin, steps, shape, values[:expected], "angstrom")
+
+
+def read_volume(src):
+    """读体数据：按内容判断 CUBE / XSF。src 可以是路径或文本。"""
+    if os.path.isfile(str(src)):
+        with open(str(src), "r", encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+        name = os.path.basename(str(src))
+    else:
+        text = str(src)
+        name = "<text>"
+    head = text[:2000].upper()
+    if "BEGIN_DATAGRID_3D" in head:
+        vol = parse_xsf_text(text)
+    else:
+        vol = parse_cube_text(text)
+    vol["name"] = name
+    return vol
+
+
+def volume_lengths(vol):
+    """三条棱的物理长度（Å）。"""
+    return [math.sqrt(sum(c * c for c in axis)) * (vol["shape"][i] - 1)
+            for i, axis in enumerate(vol["axes"])]
+
+
+def volume_value(vol, i, j, k):
+    nx, ny, nz = vol["shape"]
+    i %= nx
+    j %= ny
+    k %= nz
+    return vol["values"][(i * ny + j) * nz + k]
+
+
+def slice_grid(vol, axis=2, index=None):
+    """沿某个轴取一层：返回 2D 值场 + 两个面内坐标（Å）。"""
+    axis = int(axis) % 3
+    nx, ny, nz = vol["shape"]
+    if index is None:
+        index = vol["shape"][axis] // 2
+    index = max(0, min(int(index), vol["shape"][axis] - 1))
+    axes = vol["axes"]
+    origin = vol["origin"]
+    other = [a for a in (0, 1, 2) if a != axis]
+    na, nb = vol["shape"][other[0]], vol["shape"][other[1]]
+    u = [origin[other[0]] + axes[other[0]][other[0]] * i
+         + axes[axis][other[0]] * index for i in range(na)]
+    v = [origin[other[1]] + axes[other[1]][other[1]] * j
+         + axes[axis][other[1]] * index for j in range(nb)]
+    grid = []
+    for i in range(na):
+        row = []
+        for j in range(nb):
+            coord = [0, 0, 0]
+            coord[axis] = index
+            coord[other[0]] = i
+            coord[other[1]] = j
+            row.append(volume_value(vol, coord[0], coord[1], coord[2]))
+        grid.append(row)
+    flat = [val for row in grid for val in row]
+    return {"axis": axis, "index": index, "u": u, "v": v, "grid": grid,
+            "min": min(flat), "max": max(flat),
+            "u_unit": "Å", "v_unit": "Å"}
+
+
+_CMAP = [(0.00, (12, 18, 44)), (0.20, (24, 68, 150)), (0.40, (30, 150, 190)),
+         (0.60, (120, 210, 120)), (0.80, (250, 220, 90)), (1.00, (220, 60, 40))]
+
+
+def _cmap_color(t):
+    t = max(0.0, min(1.0, float(t)))
+    for idx in range(len(_CMAP) - 1):
+        t0, c0 = _CMAP[idx]
+        t1, c1 = _CMAP[idx + 1]
+        if t0 <= t <= t1:
+            f = (t - t0) / max(1e-9, t1 - t0)
+            return tuple(int(c0[i] + (c1[i] - c0[i]) * f) for i in range(3))
+    return _CMAP[-1][1]
+
+
+def render_slice(path, sl, title="", opts=None, return_geometry=False):
+    """画切片：填色 + 等值线 + 色标（中文标题由调用方给）。"""
+    if not _HAVE_PIL:
+        raise StructureError("no_pillow")
+    opts = dict(opts or {})
+    width = int(opts.get("width") or 760)
+    height = int(opts.get("height") or 640)
+    scale_up = 2
+    W, H = width * scale_up, height * scale_up
+    img = Image.new("RGB", (W, H), opts.get("bg") or (16, 18, 24))
+    draw = ImageDraw.Draw(img, "RGBA")
+    pad = 18 * scale_up
+    title_h = (30 * scale_up) if title else 0
+    bar_w = 22 * scale_up
+    plot = (pad, pad + title_h, W - pad - bar_w - 26 * scale_up, H - pad - 26 * scale_up)
+    nx, ny = len(sl["u"]), len(sl["v"])
+    span = max(1e-12, sl["max"] - sl["min"])
+    # 保持数据本身的横纵比：正方形切片不能拉成宽条（否则形状直接看错）
+    ext_u = abs(sl["u"][-1] - sl["u"][0]) or 1.0
+    ext_v = abs(sl["v"][-1] - sl["v"][0]) or 1.0
+    pw = plot[2] - plot[0]
+    ph = plot[3] - plot[1]
+    if pw / ph > ext_u / ext_v:
+        new_w = ph * ext_u / ext_v
+        plot = ((plot[0] + plot[2]) / 2 - new_w / 2, plot[1],
+                (plot[0] + plot[2]) / 2 + new_w / 2, plot[3])
+    else:
+        new_h = pw * ext_v / ext_u
+        plot = (plot[0], (plot[1] + plot[3]) / 2 - new_h / 2,
+                plot[2], (plot[1] + plot[3]) / 2 + new_h / 2)
+    pw = plot[2] - plot[0]
+    ph = plot[3] - plot[1]
+    cell_w = pw / max(1, nx)
+    cell_h = ph / max(1, ny)
+    levels = opts.get("levels")
+    for i in range(nx):
+        for j in range(ny):
+            t = (sl["grid"][i][j] - sl["min"]) / span
+            color = _cmap_color(t)
+            x0 = plot[0] + i * cell_w
+            y0 = plot[3] - (j + 1) * cell_h
+            draw.rectangle([x0, y0, x0 + cell_w + 1, y0 + cell_h + 1], fill=color)
+    # 等值线（按格子线性插值，画在边界上）
+    if levels:
+        for level in levels:
+            if not (sl["min"] < level < sl["max"]):
+                continue
+            for i in range(nx):
+                for j in range(ny):
+                    v = sl["grid"][i][j]
+                    if j + 1 < ny:
+                        w = sl["grid"][i][j + 1]
+                        if (v - level) * (w - level) < 0:
+                            f = (level - v) / (w - v)
+                            y = plot[3] - (j + 1 + f) * cell_h
+                            draw.line([plot[0] + i * cell_w, y,
+                                       plot[0] + (i + 1) * cell_w, y],
+                                      fill=(250, 250, 250, 180), width=1)
+                    if i + 1 < nx:
+                        w = sl["grid"][i + 1][j]
+                        if (v - level) * (w - level) < 0:
+                            f = (level - v) / (w - v)
+                            x = plot[0] + (i + f) * cell_w
+                            draw.line([x, plot[3] - (j + 1) * cell_h,
+                                       x, plot[3] - j * cell_h],
+                                      fill=(250, 250, 250, 180), width=1)
+    # 色标
+    bar_x = plot[2] + 14 * scale_up
+    seg = int((plot[3] - plot[1]) / 40) + 1
+    for s in range(seg):
+        t = 1.0 - s / float(seg)
+        y0 = plot[1] + s * (plot[3] - plot[1]) / seg
+        y1 = plot[1] + (s + 1) * (plot[3] - plot[1]) / seg
+        draw.rectangle([bar_x, y0, bar_x + bar_w, y1 + 1], fill=_cmap_color(t))
+    f_note = _font(max(9, int(height / 52)))
+    draw.text((bar_x + bar_w + 4 * scale_up, plot[1]),
+              "%.3g" % sl["max"], font=f_note, fill=(200, 208, 220), anchor="la")
+    draw.text((bar_x + bar_w + 4 * scale_up, plot[3]),
+              "%.3g" % sl["min"], font=f_note, fill=(200, 208, 220), anchor="ls")
+    if title:
+        draw.text((pad, 12 * scale_up), title, font=_font(max(12, int(height / 30))),
+                  fill=(232, 238, 246))
+    axis_name = "abc"[sl["axis"]]
+    note = "切片 ⊥%s 轴 · 第 %d 层 · %s×%s" % (axis_name, sl["index"],
+                                             "%.2f" % (sl["u"][-1] - sl["u"][0]),
+                                             "%.2f" % (sl["v"][-1] - sl["v"][0]))
+    draw.text((pad, H - 22 * scale_up), note, font=f_note, fill=(150, 158, 172))
+    img = img.resize((width, height), Image.LANCZOS)
+    if path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        img.save(path)
+    if return_geometry:
+        return {"image": img, "plot": plot, "width": width, "height": height,
+                "levels": levels or []}
+    return path
+
+
+def iso_surface(vol, level, max_grid=80):
+    """等值面：逐格看 8 个顶点与 level 的关系，收集棱上的交点，按扇形拆三角形。
+
+    不用标准 marching-cubes 查表：那是 256 项的表，手写易错；这种"逐格求交 + 扇形"
+    在小于 max_grid³ 的网格上足够快，画出来也干净（代价是三角形不保证共边，
+    对可视化无所谓）。网格超过上限时按整数步长抽稀，不改变形状。
+    """
+    nx, ny, nz = vol["shape"]
+    sx = max(1, int(math.ceil(nx / float(max_grid))))
+    sy = max(1, int(math.ceil(ny / float(max_grid))))
+    sz = max(1, int(math.ceil(nz / float(max_grid))))
+    axes = vol["axes"]
+    origin = vol["origin"]
+
+    def pos(i, j, k):
+        return (origin[0] + axes[0][0] * i + axes[1][0] * j + axes[2][0] * k,
+                origin[1] + axes[0][1] * i + axes[1][1] * j + axes[2][1] * k,
+                origin[2] + axes[0][2] * i + axes[1][2] * j + axes[2][2] * k)
+
+    tris = []
+    corners = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0),
+               (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1)]
+    edges = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3),
+             (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+    for i in range(0, nx - 1, sx):
+        for j in range(0, ny - 1, sy):
+            for k in range(0, nz - 1, sz):
+                vals = [volume_value(vol, i + c[0], j + c[1], k + c[2]) for c in corners]
+                if min(vals) > level or max(vals) < level:
+                    continue
+                pts = []
+                for a, b in edges:
+                    va, vb = vals[a], vals[b]
+                    if (va - level) * (vb - level) > 0 or va == vb:
+                        continue
+                    f = (level - va) / (vb - va)
+                    pa = corners[a]
+                    pb = corners[b]
+                    ii = i + pa[0] + (pb[0] - pa[0]) * f
+                    jj = j + pa[1] + (pb[1] - pa[1]) * f
+                    kk = k + pa[2] + (pb[2] - pa[2]) * f
+                    pts.append(pos(ii, jj, kk))
+                if len(pts) < 3:
+                    continue
+                cx = sum(p[0] for p in pts) / len(pts)
+                cy = sum(p[1] for p in pts) / len(pts)
+                cz = sum(p[2] for p in pts) / len(pts)
+                normal = [sum(v - c for c, v in zip((cx, cy, cz), p)) for p in ([0, 0, 0],)]
+                # 用顶点相对中心的法向近似（格内绕序不稳定，直接按质心扇形拆）
+                pts.sort(key=lambda p: math.atan2(p[2] - cz, p[0] - cx))
+                for idx in range(1, len(pts) - 1):
+                    tris.append((pts[0], pts[idx], pts[idx + 1]))
+    if not tris:
+        raise StructureError("empty_isosurface", level=level)
+    return {"triangles": tris, "count": len(tris), "level": level,
+            "box": (min(p[0] for t in tris for p in t), min(p[1] for t in tris for p in t),
+                    min(p[2] for t in tris for p in t), max(p[0] for t in tris for p in t),
+                    max(p[1] for t in tris for p in t), max(p[2] for t in tris for p in t))}
+
+
+def render_isosurface(path, surf, title="", opts=None, return_geometry=False):
+    """画等值面：画家算法 + 逐面 Lambert 明暗。"""
+    if not _HAVE_PIL:
+        raise StructureError("no_pillow")
+    opts = dict(opts or {})
+    width = int(opts.get("width") or 760)
+    height = int(opts.get("height") or 680)
+    scale_up = 2
+    W, H = width * scale_up, height * scale_up
+    yaw = float(opts.get("yaw", math.radians(30)))
+    pitch = float(opts.get("pitch", math.radians(22)))
+    img = Image.new("RGB", (W, H), opts.get("bg") or (16, 18, 24))
+    draw = ImageDraw.Draw(img, "RGBA")
+    pad = 16 * scale_up
+    title_h = (30 * scale_up) if title else 0
+    plot = (pad, pad + title_h, W - pad, H - pad)
+    cx = (plot[0] + plot[2]) / 2.0
+    cy = (plot[1] + plot[3]) / 2.0
+
+    tris = surf["triangles"]
+    pts = [p for tri in tris for p in tri]
+    centre = [sum(p[t] for p in pts) / len(pts) for t in range(3)]
+    local = [[[p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]] for p in tri]
+             for tri in tris]
+    span = max(max(abs(c) for c in p) for tri in local for p in tri) or 1.0
+    scale = (min(plot[2] - plot[0], plot[3] - plot[1]) * 0.46 / span) \
+        * float(opts.get("zoom", 1.0))
+
+    def project(p):
+        x, y, z = _rotate(p, yaw, pitch)
+        return cx + x * scale, cy - y * scale, z
+
+    light = [0.4, 0.55, 0.72]
+    ln = math.sqrt(sum(v * v for v in light)) or 1.0
+    light = [v / ln for v in light]
+    base = opts.get("color") or (96, 168, 232)
+
+    drawn = []
+    for tri in local:
+        u = [tri[1][i] - tri[0][i] for i in range(3)]
+        v = [tri[2][i] - tri[0][i] for i in range(3)]
+        n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
+             u[0] * v[1] - u[1] * v[0]]
+        nn = math.sqrt(sum(t * t for t in n)) or 1.0
+        n = [t / nn for t in n]
+        rot_n = _rotate(n, yaw, pitch)
+        shade = max(0.18, abs(sum(rot_n[i] * light[i] for i in range(3))))
+        depth = sum(_rotate(p, yaw, pitch)[2] for p in tri) / 3.0
+        drawn.append((depth, tri, shade))
+    drawn.sort(key=lambda item: item[0])
+    for depth, tri, shade in drawn:
+        screen = [project(p) for p in tri]
+        color = tuple(int(base[i] * (0.35 + 0.85 * shade)) for i in range(3))
+        draw.polygon([(p[0], p[1]) for p in screen],
+                     fill=color + (255,), outline=(10, 14, 20, 60))
+    if title:
+        draw.text((pad, 12 * scale_up), title, font=_font(max(12, int(height / 30))),
+                  fill=(232, 238, 246))
+    f_note = _font(max(9, int(height / 52)))
+    draw.text((pad, H - 22 * scale_up),
+              "等值面 level=%.4g · %d 个三角形" % (surf["level"], surf["count"]),
+              font=f_note, fill=(150, 158, 172))
+    img = img.resize((width, height), Image.LANCZOS)
+    if path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        img.save(path)
+    if return_geometry:
+        return {"image": img, "triangles": surf["count"], "level": surf["level"],
+                "width": width, "height": height}
+    return path
+
+
+# ---------------------------------------------------------------------------
+# 晶体形貌：BDF 读入 + Wulff 构造（半空间求交）
+# ---------------------------------------------------------------------------
+# BDF = Bravais–Donnay–Harker：每个晶面给一个"到中心的距离"，面心距 ∝ 面网密度。
+# 只有 hkl 时用 d_hkl 当相对距离（DH 定律的近似），也接受 {hkl} 家族写法。
+_BDF_SKIP = ("#", "!", ";", "%")
+
+
+def parse_bdf_text(text):
+    """解析 BDF 文本：每行 h k l [d]，或 {hkl} d。返回 [(h,k,l,d|None)]。"""
+    faces = []
+    warnings = []
+    for raw in str(text or "").replace("\r\n", "\n").split("\n"):
+        line = raw.strip()
+        if not line or line.startswith(_BDF_SKIP):
+            continue
+        tokens = line.replace(",", " ").split()
+        if not tokens:
+            continue
+        head = tokens[0]
+        if head.startswith("{") and head.endswith("}"):
+            inner = head.strip("{}")
+            # {100} 是逐位表示的指数（1,0,0），不是数字 100——之前用 \d+ 只抓到"100"
+            # 一个 token，家族写法整行被当成坏行丢掉。
+            digits = re.findall(r"-?\d", inner)
+            if len(digits) != 3:
+                warnings.append(line)
+                continue
+            h, k, l = [abs(int(v)) for v in digits]
+            dist = _num(tokens[1]) if len(tokens) > 1 else None
+            seen = {f[:3] for f in faces}
+            for perm in {(h, k, l), (h, l, k), (k, h, l), (k, l, h), (l, h, k), (l, k, h)}:
+                for signs in ((1, 1, 1), (1, 1, -1), (1, -1, 1), (-1, 1, 1),
+                              (1, -1, -1), (-1, 1, -1), (-1, -1, 1), (-1, -1, -1)):
+                    tri = (perm[0] * signs[0], perm[1] * signs[1], perm[2] * signs[2])
+                    if tri in seen:
+                        continue
+                    seen.add(tri)
+                    faces.append((tri[0], tri[1], tri[2], dist))
+            continue
+        try:
+            h, k, l = int(tokens[0]), int(tokens[1]), int(tokens[2])
+        except (ValueError, IndexError):
+            warnings.append(line)
+            continue
+        dist = _num(tokens[3]) if len(tokens) > 3 else None
+        faces.append((h, k, l, dist))
+    return faces, warnings
+
+
+def read_bdf(src):
+    """src 可以是路径或文本。"""
+    if os.path.isfile(str(src)):
+        with open(src, "r", encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+    else:
+        text = str(src)
+    faces, warnings = parse_bdf_text(text)
+    return {"faces": faces, "warnings": warnings}
+
+
+def donnhay_faces(cell, hkl_max=2, limit=40):
+    """Donnay–Harker 近似：按 d_hkl 从大到小取低指数面做候选。"""
+    rows = []
+    for h in range(0, hkl_max + 1):
+        for k in range(0, hkl_max + 1):
+            for l in range(0, hkl_max + 1):
+                if h == k == l == 0:
+                    continue
+                d = d_spacing(cell, (h, k, l))
+                if d:
+                    rows.append((h, k, l, d))
+    rows.sort(key=lambda r: -r[3])
+    return [(h, k, l, None) for h, k, l, _d in rows[:limit]]
+
+
+def wulff(cell, faces):
+    """半空间求交：n_i·x ≤ d_i 的交集，就是 BDF 形貌的凸多面体。
+
+    faces 可以是 [(h,k,l,d|None), ...]，也可以是 read_bdf() 返回的字典。
+    法向 = h a* + k b* + l c* 的归一化；距离 d = d_hkl/2 × 相对发育系数。
+    顶点 = 三平面交点里满足全部约束的那些；面 = 落在该平面上的顶点按角度排序。
+    """
+    if isinstance(faces, dict):
+        faces = faces.get("faces") or []
+    if not faces:
+        raise StructureError("no_faces")
+    inv = _mat_inverse3(cell_matrix(cell))
+    planes = []
+    for h, k, l, scale in faces:
+        if h == 0 and k == 0 and l == 0:
+            continue
+        g = [inv[0][0] * h + inv[0][1] * k + inv[0][2] * l,
+             inv[1][0] * h + inv[1][1] * k + inv[1][2] * l,
+             inv[2][0] * h + inv[2][1] * k + inv[2][2] * l]
+        norm = math.sqrt(g[0] ** 2 + g[1] ** 2 + g[2] ** 2)
+        if norm < 1e-12:
+            continue
+        unit = [g[0] / norm, g[1] / norm, g[2] / norm]
+        # |g| = 1/d，所以 d = 1/norm。距离约定：默认取 d_hkl/2（原点在晶胞中心，
+        # 这样立方 {100} 形貌正好就是那个晶胞本身，体积 = a³）；给了系数就乘上去，
+        # 系数 1.0 表示"与默认一样"，0.7 表示这一族发育得小一些。
+        d_hkl = 1.0 / norm
+        dist = (d_hkl / 2.0) * (1.0 if scale is None else float(scale))
+        planes.append({"hkl": (h, k, l), "n": unit, "d": dist})
+    if len(planes) < 4:
+        raise StructureError("too_few_faces", count=len(planes))
+
+    def solve3(p1, p2, p3):
+        # 解 N·x = d，N 的**行**是三个平面的法向。之前把 N 转置着拼进矩阵，
+        # 立方 {100} 因为对称碰巧还对，一换成 {110}/{111} 就整片错（顶点全错位、
+        # 面一个都找不到），立方八面体直接算空。
+        a = p1["n"], p2["n"], p3["n"]
+        b = [p1["d"], p2["d"], p3["d"]]
+        m = [[a[0][0], a[0][1], a[0][2]],
+             [a[1][0], a[1][1], a[1][2]],
+             [a[2][0], a[2][1], a[2][2]]]
+        det = (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+               - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+               + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+        if abs(det) < 1e-12:
+            return None
+        inv2 = _mat_inverse3(tuple(tuple(row) for row in m))
+        return [sum(inv2[i][j] * b[j] for j in range(3)) for i in range(3)]
+
+    eps = 1e-7
+    vertices = []
+    for i in range(len(planes)):
+        for j in range(i + 1, len(planes)):
+            for k in range(j + 1, len(planes)):
+                point = solve3(planes[i], planes[j], planes[k])
+                if point is None:
+                    continue
+                if all(sum(p["n"][t] * point[t] for t in range(3)) <= p["d"] + 1e-6
+                       for p in planes):
+                    if not any(sum((point[t] - v[t]) ** 2 for t in range(3)) < eps
+                               for v in vertices):
+                        vertices.append(tuple(point))
+    if len(vertices) < 4:
+        raise StructureError("degenerate_polytope")
+
+    out_faces = []
+    for plane in planes:
+        n = plane["n"]
+        ring = [v for v in vertices if abs(sum(n[t] * v[t] for t in range(3))
+                                           - plane["d"]) < 1e-5]
+        if len(ring) < 3:
+            continue
+        centre = [sum(v[t] for v in ring) / len(ring) for t in range(3)]
+        # 平面内建一组正交基，按极角排序
+        helper = [1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0]
+        u = [helper[1] * n[2] - helper[2] * n[1],
+             helper[2] * n[0] - helper[0] * n[2],
+             helper[0] * n[1] - helper[1] * n[0]]
+        un = math.sqrt(sum(t * t for t in u)) or 1.0
+        u = [t / un for t in u]
+        v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]]
+        ring.sort(key=lambda p: math.atan2(
+            sum((p[t] - centre[t]) * v[t] for t in range(3)),
+            sum((p[t] - centre[t]) * u[t] for t in range(3))))
+        out_faces.append({"hkl": plane["hkl"], "n": n, "d": plane["d"], "poly": ring})
+
+    volume = 0.0
+    for face in out_faces:
+        ring = face["poly"]
+        for idx in range(1, len(ring) - 1):
+            a, b, c = ring[0], ring[idx], ring[idx + 1]
+            u1 = [b[t] - a[t] for t in range(3)]
+            u2 = [c[t] - a[t] for t in range(3)]
+            cross = [u1[1] * u2[2] - u1[2] * u2[1],
+                     u1[2] * u2[0] - u1[0] * u2[2],
+                     u1[0] * u2[1] - u1[1] * u2[0]]
+            volume += abs(sum(cross[t] * a[t] for t in range(3))) / 6.0
+    # 上面按四面体分解算的是"从原点张开的体积"，凸多面体且含原点时即体积
+    return {"faces": out_faces, "vertices": vertices, "volume": volume,
+            "count": len(out_faces)}
+
+
+def form_key(hkl):
+    """把 (h,k,l) 归到一个单形：绝对值降序拼接，(1,0,0)→{100}、(1,1,0)→{110}。"""
+    return "{%s}" % "".join(str(v) for v in sorted((abs(x) for x in hkl), reverse=True))
+
+
+_FORM_COLORS = [(0x6F, 0xA8, 0xDC), (0xDC, 0x9F, 0x6F), (0x8C, 0xD9, 0x9A),
+                (0xD9, 0x8C, 0xC4), (0xC9, 0xD9, 0x8C), (0x9A, 0x8C, 0xD9)]
+
+
+def render_morphology(path, morph, title="", opts=None, return_geometry=False):
+    """画形貌多面体：按单形配色 + 面指数标注。"""
+    if not _HAVE_PIL:
+        raise StructureError("no_pillow")
+    opts = dict(opts or {})
+    width = int(opts.get("width") or 800)
+    height = int(opts.get("height") or 720)
+    scale_up = max(1, int(opts.get("supersample") or 2))
+    W, H = width * scale_up, height * scale_up
+    yaw = float(opts.get("yaw", math.radians(28)))
+    pitch = float(opts.get("pitch", math.radians(22)))
+    bg = opts.get("bg") or (18, 22, 30)
+    img = Image.new("RGB", (W, H), bg)
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    pad = 16 * scale_up
+    title_h = (30 * scale_up) if title else 0
+    plot = (pad, pad + title_h, W - pad, H - pad)
+    cx = (plot[0] + plot[2]) / 2.0
+    cy = (plot[1] + plot[3]) / 2.0
+
+    pts = [_rotate(v, yaw, pitch) for v in morph["vertices"]]
+    span = max(max(abs(p[0]), abs(p[1])) for p in pts) or 1.0
+    scale = (min(plot[2] - plot[0], plot[3] - plot[1]) * 0.44 / span) \
+        * float(opts.get("zoom", 1.0))
+
+    def project(point):
+        x, y, z = _rotate(point, yaw, pitch)
+        return cx + x * scale, cy - y * scale, -z
+
+    forms = {}
+    order = []
+    for face in morph["faces"]:
+        key = form_key(face["hkl"])
+        if key not in forms:
+            forms[key] = _FORM_COLORS[len(forms) % len(_FORM_COLORS)]
+            order.append(key)
+
+    drawn = []
+    for face in morph["faces"]:
+        poly = [project(v) for v in face["poly"]]
+        depth = sum(p[2] for p in poly) / len(poly)
+        drawn.append((depth, face, poly))
+    drawn.sort(key=lambda item: -item[0])          # 远的先画
+    for depth, face, poly in drawn:
+        color = forms[form_key(face["hkl"])]
+        fade = max(0.45, min(1.0, 0.55 + 0.45 * (depth + span) / (2 * span or 1.0)))
+        shade = tuple(int(c * fade) for c in color)
+        draw.polygon([(p[0], p[1]) for p in poly], fill=shade + (228,),
+                     outline=(240, 244, 250, 200))
+        if opts.get("label_faces", True) and depth > 0:
+            mx = sum(p[0] for p in poly) / len(poly)
+            my = sum(p[1] for p in poly) / len(poly)
+            draw.text((mx, my), form_key(face["hkl"]), font=_font(max(9, int(height / 46))),
+                      fill=(16, 20, 28), anchor="mm")
+
+    img = img.resize((width, height), Image.LANCZOS)
+    draw = ImageDraw.Draw(img, "RGBA")
+    if title:
+        draw.text((16, 12), title, font=_font(max(12, int(height / 30))),
+                  fill=(238, 242, 248))
+    legend_y = height - 16 - 18 * len(order)
+    f_note = _font(max(9, int(height / 50)))
+    for idx, key in enumerate(order):
+        yy = legend_y + idx * 18
+        draw.rectangle([16, yy + 3, 30, yy + 14], fill=forms[key])
+        draw.text((36, yy), key, font=f_note, fill=(214, 222, 234))
+    if path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        img.save(path)
+    if return_geometry:
+        return {"faces": len(morph["faces"]), "forms": order, "volume": morph["volume"],
+                "image": img, "width": width, "height": height}
+    return path
+
+
+# ---------------------------------------------------------------------------
+# 磁矩
+# ---------------------------------------------------------------------------
+_MOMENT_TAGS = (("_atom_site_moment_cartn_x", "_atom_site_moment_cartn_y",
+                 "_atom_site_moment_cartn_z"),
+                ("_atom_site_moment.crystalaxis_x", "_atom_site_moment.crystalaxis_y",
+                 "_atom_site_moment.crystalaxis_z"))
+
+
+def magnetic_arrows(model, scale=1.0):
+    """把带磁矩的原子转成箭头端点（沿磁矩方向，长度按阿托姆占位度缩放）。"""
+    arrows = []
+    for atom in model["atoms"]:
+        moment = atom.get("moment")
+        if not moment:
+            continue
+        mag = math.sqrt(sum(v * v for v in moment))
+        if mag <= 1e-9:
+            continue
+        unit = [v / mag for v in moment]
+        length = 1.2 * scale
+        start = atom["cart"]
+        end = [start[i] + unit[i] * length for i in range(3)]
+        arrows.append({"index": model["atoms"].index(atom), "element": atom["element"],
+                       "start": start, "end": end, "magnitude": mag})
+    return arrows
+
+
+# ---------------------------------------------------------------------------
+# 粉末 X 射线衍射（模拟）
+# ---------------------------------------------------------------------------
+# 用途说清楚：这是"用结构算出来的峰位 + 相对强度"，用来和实测 Raman/XRPD 对峰位，
+# 不是 Rietveld 精修，也不打算给出定量相含量。强度只做到 |F|²×LP，未做消光、
+# 择优取向、仪器因子修正——所以文案里一律写"相对强度"。
+CUKA = 1.54056          # Cu Kα1 / Kα2 平均，Å
+
+
+def _mat_inverse3(m):
+    (a, b, c), (d, e, f), (g, h, i) = m
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    if abs(det) < 1e-12:
+        raise StructureError("degenerate_cell")
+    inv = [[(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det],
+           [(f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det],
+           [(d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det]]
+    return inv
+
+
+def d_spacing(cell, hkl):
+    """由晶胞和 (hkl) 算面间距 d（Å）。倒易格 = 正空间矩阵逆的转置。"""
+    m = cell_matrix(cell)
+    inv = _mat_inverse3(m)
+    # 倒易矢量 = inv * (h,k,l)，因为 M 的行是 a,b,c
+    h, k, l = hkl
+    g = [inv[0][0] * h + inv[0][1] * k + inv[0][2] * l,
+         inv[1][0] * h + inv[1][1] * k + inv[1][2] * l,
+         inv[2][0] * h + inv[2][1] * k + inv[2][2] * l]
+    norm = math.sqrt(g[0] ** 2 + g[1] ** 2 + g[2] ** 2)
+    if norm < 1e-12:
+        return None
+    return 1.0 / norm
+
+
+def scattering_factor(element, q):
+    """f0(sinθ/λ)：查采样表并线性插值；表里没有的元素给个保守常数。"""
+    tables = _tables()
+    table = getattr(tables, "SCATTER", {}).get(element)
+    if not table:
+        return 8.0
+    q0 = float(getattr(tables, "SCATTER_Q0", 0.0))
+    dq = float(getattr(tables, "SCATTER_DQ", 0.02)) or 0.02
+    if q <= q0:
+        return float(table[0])
+    pos = (q - q0) / dq
+    idx = int(pos)
+    if idx >= len(table) - 1:
+        return float(table[-1]) * 0.5          # 超出采样范围后继续衰减
+    frac = pos - idx
+    return float(table[idx]) * (1 - frac) + float(table[idx + 1]) * frac
+
+
+def structure_factor(model, hkl, q=None):
+    """结构因子 F(hkl)（复数），含占位度与温度因子。"""
+    cell = model["cell"]
+    if q is None:
+        d = d_spacing(cell, hkl)
+        if not d:
+            return 0j
+        q = 1.0 / (2.0 * d)
+    h, k, l = hkl
+    re_sum = 0.0
+    im_sum = 0.0
+    twopi = 2.0 * math.pi
+    for atom in model["atoms"]:
+        f0 = scattering_factor(atom["element"], q) * float(atom.get("occ", 1.0))
+        u = atom.get("u")
+        if u:
+            # U_iso (Å²) → B = 8π²U；温度因子 exp(-B q²)
+            f0 *= math.exp(-8.0 * math.pi ** 2 * float(u) * q * q)
+        if f0 == 0.0:
+            continue
+        phase = twopi * (h * atom["fx"] + k * atom["fy"] + l * atom["fz"])
+        re_sum += f0 * math.cos(phase)
+        im_sum += f0 * math.sin(phase)
+    return complex(re_sum, im_sum)
+
+
+def _hkl_hashes(cell, two_theta_max, wavelength, d_min=None):
+    """枚举半个倒易空间（hkl 与 -h-k-l 等价，只取一次）。"""
+    lengths = [float(cell[0]), float(cell[1]), float(cell[2])]
+    if d_min is None:
+        theta = math.radians(two_theta_max / 2.0)
+        sin_t = math.sin(theta)
+        d_min = wavelength / (2.0 * sin_t) if sin_t > 1e-9 else min(lengths)
+    out = []
+    for h in range(0, int(lengths[0] / d_min) + 2):
+        for k in range(-int(lengths[1] / d_min) - 2, int(lengths[1] / d_min) + 3):
+            for l in range(-int(lengths[2] / d_min) - 2, int(lengths[2] / d_min) + 3):
+                if h == 0 and k == 0 and l <= 0:
+                    continue
+                if h == 0 and k < 0:
+                    continue
+                d = d_spacing(cell, (h, k, l))
+                if not d or d < d_min:
+                    continue
+                out.append((h, k, l, d))
+    out.sort(key=lambda item: item[3])
+    return out
+
+
+def pseudo_voigt(x, fwhm, eta=0.5):
+    if fwhm <= 0:
+        return 0.0
+    w2 = fwhm * fwhm
+    g = math.exp(-4.0 * math.log(2.0) * x * x / w2)
+    lor = 1.0 / (1.0 + 4.0 * x * x / w2)
+    return eta * lor + (1.0 - eta) * g
+
+
+def powder_pattern(model, wavelength=CUKA, two_theta=(5.0, 90.0), fwhm=0.12,
+                   eta=0.5, step=None, d_min=None):
+    """模拟粉末衍射：返回曲线 + 反射列表（相对强度，归一化到 100）。"""
+    cell = model["cell"]
+    lo, hi = float(two_theta[0]), float(two_theta[1])
+    if hi <= lo:
+        raise StructureError("bad_range")
+    if step is None:
+        step = max(0.005, min(0.02, fwhm / 6.0))
+    n = int((hi - lo) / step) + 1
+    xs = [lo + i * step for i in range(n)]
+    ys = [0.0] * n
+
+    reflections = []
+    for h, k, l, d in _hkl_hashes(cell, hi, wavelength, d_min=d_min):
+        sin_theta = wavelength / (2.0 * d)
+        if sin_theta <= 0 or sin_theta >= 1.0:
+            continue
+        theta = math.asin(sin_theta)
+        tt = math.degrees(2.0 * theta)
+        if tt < lo or tt > hi:
+            continue
+        q = 1.0 / (2.0 * d)
+        f = structure_factor(model, (h, k, l), q)
+        inten = (f.real ** 2 + f.imag ** 2)
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        # Lorentz-偏振（Bragg-Brentano）
+        lp = (1.0 + math.cos(2.0 * theta) ** 2) / max(1e-9, (sin_t ** 2) * cos_t)
+        inten *= lp
+        if inten <= 0:
+            continue
+        reflections.append({"h": h, "k": k, "l": l, "d": d, "two_theta": tt,
+                            "q": q, "i": inten, "f": abs(f)})
+        # 累加到曲线
+        half = int(3.0 * fwhm / step) + 1
+        centre = (tt - lo) / step
+        for idx in range(max(0, int(centre) - half), min(n, int(centre) + half + 2)):
+            ys[idx] += inten * pseudo_voigt(xs[idx] - tt, fwhm, eta)
+
+    peak = max(ys) if ys else 0.0
+    if peak <= 0:
+        raise StructureError("no_reflections")
+    ys = [100.0 * v / peak for v in ys]
+
+    # 反射按强度排序，并在同一 2θ 附近只留最强的一条做标注
+    reflections.sort(key=lambda r: -r["i"])
+    labelled = []
+    used = []
+    for ref in reflections:
+        if any(abs(ref["two_theta"] - u) < fwhm for u in used):
+            continue
+        used.append(ref["two_theta"])
+        labelled.append(ref)
+        if len(labelled) >= 12:
+            break
+    top_i = reflections[0]["i"] if reflections else 1.0
+    for ref in reflections:
+        ref["rel"] = 100.0 * ref["i"] / top_i
+
+    return {
+        "two_theta": xs,
+        "intensity": ys,
+        "reflections": reflections,
+        "labelled": labelled,
+        "wavelength": wavelength,
+        "fwhm": fwhm,
+        "range": (lo, hi),
+        "count": len(reflections),
+        "cell_volume": model.get("volume"),
+    }
+
+
+def render_powder(path, pattern, title="", opts=None):
+    """把模拟衍射画成图：曲线 + 主峰 hkl 标注（中文标题由调用方给）。"""
+    if not _HAVE_PIL:
+        raise StructureError("no_pillow")
+    opts = dict(opts or {})
+    width = int(opts.get("width") or 1000)
+    height = int(opts.get("height") or 460)
+    scale_up = 2
+    W, H = width * scale_up, height * scale_up
+    bg = opts.get("bg") or (255, 255, 255)
+    img = Image.new("RGB", (W, H), bg)
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    pad_l, pad_r, pad_t, pad_b = 84 * scale_up, 24 * scale_up, 46 * scale_up, 52 * scale_up
+    xs = pattern["two_theta"]
+    ys = pattern["intensity"]
+    lo, hi = pattern["range"]
+    f_num = _font(11 * scale_up)
+    f_title = _font(15 * scale_up)
+    f_lab = _font(10 * scale_up)
+
+    def sx(v):
+        return pad_l + (v - lo) / max(1e-9, (hi - lo)) * (W - pad_l - pad_r)
+
+    def sy(v):
+        return H - pad_b - (v / 100.0) * (H - pad_t - pad_b)
+
+    # 网格
+    for frac in (0, 0.25, 0.5, 0.75, 1.0):
+        y = sy(frac * 100.0)
+        draw.line([pad_l, y, W - pad_r, y], fill=(228, 231, 236, 255), width=1)
+        draw.text((pad_l - 8 * scale_up, y), "%d" % int(frac * 100), font=f_num,
+                  fill=(110, 118, 130), anchor="rm")
+    xt = [lo + i * (hi - lo) / 8.0 for i in range(9)]
+    for v in xt:
+        x = sx(v)
+        draw.line([x, H - pad_b, x, H - pad_b + 5 * scale_up], fill=(120, 128, 140), width=1)
+        draw.text((x, H - pad_b + 8 * scale_up), "%.0f" % v, font=f_num,
+                  fill=(110, 118, 130), anchor="ma")
+
+    # 曲线
+    pts = [(sx(x), sy(y)) for x, y in zip(xs, ys)]
+    if len(pts) > 1:
+        draw.line(pts, fill=(180, 40, 40), width=max(1, 2 * scale_up))
+
+    # 主峰标注（密集区做避让：同一横向位置反复出现时把标签往上抬）
+    placed = []
+    for ref in pattern.get("labelled", [])[:8]:
+        x = sx(ref["two_theta"])
+        top = sy(min(100.0, ref["rel"])) if ref["rel"] > 5 else sy(12)
+        draw.line([x, H - pad_b, x, top], fill=(200, 90, 90, 120), width=1)
+        label = "(%d%d%d)" % (ref["h"], ref["k"], ref["l"])
+        ly = top - 4 * scale_up
+        bump = 0
+        while any(abs(x - px) < 46 * scale_up and abs(ly - py) < 15 * scale_up
+                  for px, py in placed) and bump < 4:
+            bump += 1
+            ly -= 15 * scale_up
+        placed.append((x, ly))
+        draw.text((x, ly), label, font=f_lab, fill=(120, 60, 60), anchor="mb")
+
+    if title:
+        draw.text((pad_l, 14 * scale_up), title, font=f_title, fill=(30, 34, 40))
+    note = "Cu Kα %.4f Å · 2θ %.0f–%.0f° · 相对强度（峰位交叉验证用，非 Rietveld 精修）" % (
+        pattern["wavelength"], lo, hi)
+    draw.text((pad_l, H - 22 * scale_up), note, font=f_lab, fill=(120, 128, 140))
+
+    img = img.resize((width, height), Image.LANCZOS)
+    if path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        img.save(path)
+    return img
+
+
+# ---------------------------------------------------------------------------
+# 配位多面体的几何畸变
+# ---------------------------------------------------------------------------
+def distortion(model):
+    """每个中心原子的配位多面体：键长方差、Baur 畸变指数、体积（CN 3/4 可算）。"""
+    atoms = model["atoms"]
+    # 邻居坐标必须用"加上周期像位移"的位置：否则跨晶胞的键会指向反方向，
+    # 四面体体积算出来能差一倍（实测石英三个 Si 位 2.63 / 2.63 / 3.78 Å³，
+    # 而理想值都该是 2.2 左右）。
+    m = model["cell_matrix"]
+
+    def shifted(index, shift):
+        base = atoms[index]["cart"]
+        s = shift or (0, 0, 0)
+        return (base[0] + m[0][0] * s[0] + m[1][0] * s[1] + m[2][0] * s[2],
+                base[1] + m[0][1] * s[0] + m[1][1] * s[1] + m[2][1] * s[2],
+                base[2] + m[0][2] * s[0] + m[1][2] * s[1] + m[2][2] * s[2])
+
+    neighbours = {i: [] for i in range(len(atoms))}
+    for bond in model["bonds"]:
+        shift = bond.get("shift") or (0, 0, 0)
+        reverse = (-shift[0], -shift[1], -shift[2])
+        neighbours[bond["i"]].append((bond["j"], bond["d"], shifted(bond["j"], shift)))
+        neighbours[bond["j"]].append((bond["i"], bond["d"], shifted(bond["i"], reverse)))
+
+    rows = []
+    for index, atom in enumerate(atoms):
+        if atom["element"] in ANIONS:
+            continue
+        shell = neighbours[index]
+        if len(shell) < 3:
+            continue
+        lengths = [item[1] for item in shell]
+        n = len(lengths)
+        mean = sum(lengths) / n
+        sigma2 = sum((v - mean) ** 2 for v in lengths) / n
+        baur = 100.0 * sum(abs(v - mean) / mean for v in lengths) / n
+        volume = None
+        pts = [item[2] for item in shell]
+        if n == 4:
+            a, b, c, d = pts
+            u = [b[i] - a[i] for i in range(3)]
+            v = [c[i] - a[i] for i in range(3)]
+            w = [d[i] - a[i] for i in range(3)]
+            det = (u[0] * (v[1] * w[2] - v[2] * w[1])
+                   - u[1] * (v[0] * w[2] - v[2] * w[0])
+                   + u[2] * (v[0] * w[1] - v[1] * w[0]))
+            volume = abs(det) / 6.0
+        elif n == 3:
+            a, b, c = pts
+            u = [b[i] - a[i] for i in range(3)]
+            v = [c[i] - a[i] for i in range(3)]
+            cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
+                     u[0] * v[1] - u[1] * v[0]]
+            volume = math.sqrt(sum(t * t for t in cross)) / 2.0
+        rows.append({
+            "label": atom.get("label", atom["element"]),
+            "element": atom["element"],
+            "cn": n,
+            "mean": mean,
+            "sigma2": sigma2,
+            "baur": baur,
+            "volume": volume,
+        })
+    return rows
+
+
