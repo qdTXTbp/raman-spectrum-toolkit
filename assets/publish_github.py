@@ -62,6 +62,32 @@ FILES = [
 TOK = None
 
 
+def release_message():
+    """提交信息取 CHANGELOG 最新一节的标题 + 第一条要点。
+
+    以前这里把某一版的文案写死在脚本里，结果 v2.6 的提交信息还是 v2.5 的
+    "图例摆放…"，历史页上看着完全不对。
+    """
+    try:
+        with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as fh:
+            lines = [ln.rstrip() for ln in fh]
+    except OSError:
+        return ""
+    title, bullet = "", ""
+    for line in lines:
+        if line.startswith("## "):
+            if title:
+                break
+            title = line[3:].strip()
+            continue
+        if title and not bullet and line.strip().startswith("*"):
+            bullet = line.strip().lstrip("*").strip()
+            break
+    text = " ".join(x for x in (title, bullet) if x)
+    text = text.replace("**", "").split("（")[0].strip()
+    return text[:110] or ""
+
+
 def version():
     src = open(os.path.join(ROOT, "jws2csv.py"), encoding="utf-8").read()
     m = re.search(r'_MANUAL_VERSION\s*=\s*"([^"]+)"', src)
@@ -187,8 +213,7 @@ def main():
     _st, tree = call("POST", "%s/repos/%s/%s/git/trees" % (API, OWNER, REPO),
                      {"tree": blobs})
     _st, commit = call("POST", "%s/repos/%s/%s/git/commits" % (API, OWNER, REPO),
-                       {"message": "%s 图例摆放：几条谱线列几条、改到绘图区外不压谱线，"
-                                   "可在预览窗口拖动并记住位置" % tag,
+                       {"message": release_message() or tag,
                         "tree": tree["sha"],
                         "parents": ([parent] if parent else []),
                         "author": {"name": login, "email": email},
