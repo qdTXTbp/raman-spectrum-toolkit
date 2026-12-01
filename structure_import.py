@@ -46,8 +46,16 @@ class ImportError_(Exception):
 # 目录
 # ---------------------------------------------------------------------------
 def configure(data_root_provider=None):
-    """让主程序把 data_root() 注入进来（数据目录可被用户改到别处）。"""
-    _DATA_ROOT_PROVIDER[0] = data_root_provider
+    """让主程序把 data_root() 注入进来（数据目录可被用户改到别处）。
+
+    既接受"返回路径的函数"，也接受直接给路径——早先只认函数，
+    传字符串时会静默退回默认目录，调用方以为换成功了。
+    """
+    if isinstance(data_root_provider, (str, bytes, os.PathLike)):
+        path = os.fspath(data_root_provider)
+        _DATA_ROOT_PROVIDER[0] = (lambda p=path: p)
+    else:
+        _DATA_ROOT_PROVIDER[0] = data_root_provider
     return True
 
 
@@ -131,13 +139,18 @@ def _clean_value(value):
 def parse_header(text):
     """从 CIF 里取少量头部信息（不展开对称、不依赖 structurelib）。"""
     info = {"mineral": "", "space_group": "", "it_number": "", "cell": "", "formula": ""}
+    block_name = ""
+    chem_name = ""
     for raw in text.replace("\r\n", "\n").split("\n"):
         line = raw.strip()
         if not line:
             continue
         low = line.lower()
-        if low.startswith("data_") and not info["mineral"]:
-            info["mineral"] = line[5:].strip()
+        # data_ 块名只是兜底：AMCSD 的块名普遍是 data_global，若先占住 mineral 字段，
+        # 真正的矿物名（_chemical_name_mineral）就永远进不来，索引里全是 "global"，
+        # 按矿物名定位结构因此失效。
+        if low.startswith("data_") and not block_name:
+            block_name = line[5:].strip()
             continue
         if not low.startswith("_"):
             continue
@@ -148,8 +161,8 @@ def parse_header(text):
         value = _clean_value(value)
         if not value:
             continue
-        if key in ("_chemical_name_mineral", "_chemical_name_common") and not info["mineral"]:
-            info["mineral"] = value
+        if key in ("_chemical_name_mineral", "_chemical_name_common") and not chem_name:
+            chem_name = value
         elif key in ("_chemical_formula_sum", "_chemical_formula_structural") and not info["formula"]:
             info["formula"] = value
         elif key in ("_symmetry_space_group_name_h-m", "_space_group_name_h-m_alt") \
@@ -167,6 +180,8 @@ def parse_header(text):
         cells.append(_clean_value(m.group(1)))
     if len(cells) == 6:
         info["cell"] = " ".join(cells)
+    fallback = "" if block_name.strip().lower() in ("global", "data_global") else block_name
+    info["mineral"] = (chem_name or fallback).strip()
     return info
 
 
@@ -379,6 +394,49 @@ def _norm(name):
     return re.sub(r"[^0-9a-z]+", "", str(name or "").lower())
 
 
+def rebuild_index(dest=None):
+    """按磁盘上现有的结构文件重建索引。
+
+    用途：索引是增量写的，早期版本把 data_global 当成矿物名记了进去，
+    那些旧行不会自己变对；重建一次即可修好（不改动 CIF 文件本身）。
+    """
+    folder = structure_dir(dest=dest)
+    rows = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return {"ok": False, "count": 0}
+    for name in names:
+        if name == _INDEX_NAME or not name.lower().endswith(_STRUCT_SUFFIX):
+            continue
+        full = os.path.join(folder, name)
+        try:
+            with open(full, "r", encoding="utf-8", errors="ignore") as fh:
+                text = fh.read(4000)
+        except OSError:
+            continue
+        info = parse_header(text)
+        rows.append({"file": name, "mineral": info.get("mineral", ""),
+                     "space_group": info.get("space_group", ""),
+                     "it_number": info.get("it_number", ""),
+                     "cell": info.get("cell", ""),
+                     "source": source_label(full),
+                     "imported_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    rows.sort(key=lambda r: r.get("file", ""))
+    target = index_path(dest)
+    tmp = target + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8-sig", newline="") as fh:
+            fh.write(",".join(_INDEX_HEADER) + "\n")
+            for row in rows:
+                fh.write(",".join(
+                    str(row.get(col, "")).replace(",", ";") for col in _INDEX_HEADER) + "\n")
+        os.replace(tmp, target)
+    except OSError:
+        return {"ok": False, "count": 0}
+    return {"ok": True, "count": len(rows)}
+
+
 def resolve(mineral_en=None, rruffid=None, dest=None):
     """按 RRUFFID → 矿物名 的顺序在本地库里找结构文件。"""
     folder = structure_dir(dest=dest)
@@ -400,6 +458,11 @@ def resolve(mineral_en=None, rruffid=None, dest=None):
             return os.path.join(folder, name)
     for name in files:
         if _norm(os.path.splitext(name)[0]).startswith(want):
+            return os.path.join(folder, name)
+    # 文件名常常是"中文矿名_英文名_编号"，英文名在中间：包含匹配兜底，
+    # 这样旧索引（mineral 记成 global 的）也能命中。
+    for name in files:
+        if want in _norm(os.path.splitext(name)[0]):
             return os.path.join(folder, name)
     for row in index_rows(dest):
         if _norm(row.get("mineral")) == want:
