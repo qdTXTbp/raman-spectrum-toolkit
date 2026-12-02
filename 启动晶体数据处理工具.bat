@@ -1,5 +1,5 @@
 @echo off
-title Raman Spectrum Toolkit
+title Crystal Data Toolkit
 chcp 65001 >nul
 cd /d "%~dp0"
 where pyw >nul 2>nul

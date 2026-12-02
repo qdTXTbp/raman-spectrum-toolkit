@@ -1,4 +1,4 @@
-"""拉曼光谱工具 · Raman Spectrum Toolkit
+"""晶体数据处理工具 · Crystal Data Toolkit
 （JASCO .jws 转换 · 拉曼峰分析 · 矿物鉴定 / Convert · Analyze · Identify）
 
 基本转换：
@@ -19,7 +19,7 @@
 界面自带光谱预览：选中文件即可看图；可在图上左键补标峰、右键删除。
 
 用法：
-    双击 “启动拉曼光谱工具.bat”        打开图形界面
+    双击 “启动晶体数据处理工具.bat”        打开图形界面
     python jws2csv.py                  打开图形界面
     python jws2csv.py a.jws 某文件夹    命令行批量转换（文件夹递归查找光谱文件）
     python jws2csv.py --png a.jws      导出 PNG 图片
@@ -623,6 +623,15 @@ def localize_menu(menu):
                 pass
 
 
+_LANG_HOOKS = []
+
+
+def on_language_change(func):
+    """登记"切语言后要重新生成文案"的回调（动态文案 apply_language 管不到）。"""
+    if func not in _LANG_HOOKS:
+        _LANG_HOOKS.append(func)
+
+
 def apply_language():
     """按当前语言把登记过的窗口标题/控件/菜单/表头文案重新套用一遍。"""
     for widget, cn in _LOC_TITLE:
@@ -658,6 +667,13 @@ def apply_language():
         try:
             menu.entryconfigure(i, label=T(cn))
         except Exception:
+            pass
+    # 动态文案（"已选 N 个"、折叠摘要、预览信息行）apply_language 管不到，
+    # 由各窗口登记的回调自己重算。
+    for func in list(_LANG_HOOKS):
+        try:
+            func()
+        except Exception:      # noqa: BLE001 - 切换语言不该因为一处失败而中断
             pass
 
 
@@ -3477,7 +3493,7 @@ def _load_settings():
 def _save_settings(data):
     try:
         with open(_settings_path(), "w", encoding="utf-8") as f:
-            f.write(T("# 拉曼光谱工具 设置文件（请勿删除本文件）\n"))
+            f.write(T("# 晶体数据处理工具 设置文件（请勿删除本文件）\n"))
             for key, value in data.items():
                 f.write("%s=%s\n" % (key, value))
         return True
@@ -4157,7 +4173,7 @@ def build_report(paths, out_path=None, title=None, plot=None, verbose=False,
     notes.append(T("报告为单个 HTML 文件，图片已内嵌；可用浏览器“打印 → 另存为 PDF”，")
                  + _sp() + T("也可直接用 Word / WPS 打开。"))
     write_report_html(out_path, title or T("光谱分析报告"),
-                      subtitle=T("由 拉曼光谱工具 生成 · 共 %d 条光谱") % len(spectra),
+                      subtitle=T("由 晶体数据处理工具 生成 · 共 %d 条光谱") % len(spectra),
                       info=info, images=images, tables=tables, notes=notes)
     return out_path, len(spectra)
 
@@ -6682,7 +6698,7 @@ def write_jcamp(path, xs, ys, meta=None, title=None, dtype="RAMAN SPECTRUM",
     lines.append("##TITLE=%s" % (title or os.path.splitext(os.path.basename(path))[0]))
     lines.append("##JCAMP-DX=5.01")
     lines.append("##DATA TYPE=%s" % dtype)
-    lines.append("##ORIGIN=%s" % T("拉曼光谱工具"))
+    lines.append("##ORIGIN=%s" % T("晶体数据处理工具"))
     for key in ("RRUFFID", "MINERAL", "WAVELENGTH", "SAMPLE"):
         if meta.get(key):
             lines.append("##%s=%s" % (key, meta[key]))
@@ -6766,7 +6782,7 @@ def _print_usage():
     """命令行用法（双语）。"""
     for line in (
             "用法：",
-            "    双击“启动拉曼光谱工具.bat”或直接运行（不带参数）= 打开图形界面",
+            "    双击“启动晶体数据处理工具.bat”或直接运行（不带参数）= 打开图形界面",
             "    jws2csv.py 文件/文件夹 [--xlsx --png --csv --peaks]    批量转换",
             "    jws2csv.py --identify 文件           未知光谱全库鉴定",
             "    jws2csv.py --pair 文件               与本地库自动配对",
@@ -8269,6 +8285,290 @@ def _cli(args):
     return 0 if fail == 0 else 1
 
 
+def _attach_tooltip(widget, text, delay=450):
+    """给控件挂一个悬停提示（tkinter 自带能力，不引第三方库）。"""
+    state = {"job": None, "win": None}
+
+    def show():
+        if state["win"] is not None:
+            return
+        try:
+            x = widget.winfo_rootx() + 12
+            y = widget.winfo_rooty() + widget.winfo_height() + 4
+        except Exception:      # noqa: BLE001
+            return
+        win = tk.Toplevel(widget)
+        win.wm_overrideredirect(True)
+        win.wm_geometry("+%d+%d" % (x, y))
+        try:
+            win.attributes("-topmost", True)
+        except Exception:      # noqa: BLE001
+            pass
+        tk.Label(win, text=text, background="#ffffe0", relief="solid", borderwidth=1,
+                 font=("Microsoft YaHei UI", 8), padx=6, pady=2).pack()
+        state["win"] = win
+
+    def hide(_e=None):
+        if state["job"]:
+            try:
+                widget.after_cancel(state["job"])
+            except Exception:      # noqa: BLE001
+                pass
+            state["job"] = None
+        if state["win"] is not None:
+            state["win"].destroy()
+            state["win"] = None
+
+    def enter(_e=None):
+        hide()
+        state["job"] = widget.after(delay, show)
+
+    widget.bind("<Enter>", enter, add="+")
+    widget.bind("<Leave>", hide, add="+")
+    widget.bind("<ButtonPress>", hide, add="+")
+
+
+class _FileListAdapter:
+    """把 ttk.Treeview 包装成 tk.Listbox 的接口。
+
+    主界面里有 30 多处 self.listbox.xxx 的调用（选中、插入、删除、滚动、绑定）。
+    换成 Treeview 是为了能显示"类型 / 大小 / 状态"并支持排序筛选，
+    但那 30 多处不该跟着改——这里只实现它们用到的 9 个方法，语义与 Listbox 一致，
+    于是替换是局部的、可回退的。
+    """
+
+    def __init__(self, tree, detail=None):
+        self.tree = tree
+        self._ids = []
+        self._detail = detail          # path -> (类型, 大小, 状态)
+
+    # ---- 写入 ----
+    def insert(self, where, text):
+        kind, size, status = ("", "", "")
+        if self._detail:
+            try:
+                kind, size, status = self._detail(text)
+            except Exception:      # noqa: BLE001 - 详情只是显示用，不能影响加入
+                pass
+        iid = self.tree.insert("", "end", values=(text, kind, size, status))
+        self._ids.append(iid)
+        return iid
+
+    def set_status(self, index, status):
+        if 0 <= index < len(self._ids):
+            iid = self._ids[index]
+            vals = list(self.tree.item(iid, "values"))
+            while len(vals) < 4:
+                vals.append("")
+            vals[3] = status
+            self.tree.item(iid, values=vals)
+
+    # ---- 删除 ----
+    def delete(self, first, last=None):
+        if last is not None:                 # delete(0, "end")
+            for iid in self._ids:
+                self.tree.delete(iid)
+            self._ids.clear()
+            return
+        idx = int(first)
+        if 0 <= idx < len(self._ids):
+            iid = self._ids.pop(idx)
+            self.tree.delete(iid)
+
+    def clear(self):
+        self.delete(0, "end")
+
+    # ---- 选中 ----
+    def curselection(self):
+        sel = self.tree.selection()
+        out = []
+        for iid in sel:
+            try:
+                out.append(self._ids.index(iid))
+            except ValueError:
+                continue
+        return tuple(sorted(out))
+
+    def selection_clear(self, first=None, last=None):
+        sel = self.tree.selection()
+        if sel:                       # 空选中时无参调用 selection_remove 会报 Tcl 错
+            self.tree.selection_remove(*sel)
+
+    def selection_set(self, first, last=None):
+        # Listbox 允许 selection_set(0, "end") 一次选一片，适配器也要支持
+        if last is not None:
+            start = 0 if str(first) == "0" else int(first)
+            stop = len(self._ids) - 1 if str(last) == "end" else int(last)
+            iids = self._ids[max(0, start):stop + 1]
+            if iids:
+                self.tree.selection_add(*iids)      # Listbox 是累加，不是替换
+                self.tree.focus(iids[-1])
+                self.tree.see(iids[0])
+            return
+        idx = int(first)
+        if 0 <= idx < len(self._ids):
+            iid = self._ids[idx]
+            self.tree.selection_add(iid)
+            self.tree.focus(iid)
+            self.tree.see(iid)
+
+    def activate(self, index):
+        self.selection_set(index)
+
+    # ---- 外观 / 事件 ----
+    def yview(self, *args):
+        return self.tree.yview(*args)
+
+    def configure(self, **kw):
+        if "yscrollcommand" in kw:
+            self.tree.configure(yscrollcommand=kw.pop("yscrollcommand"))
+        return self.tree.configure(**kw)
+
+    def bind(self, seq, func, add=None):
+        if seq == "<<ListboxSelect>>":
+            seq = "<<TreeviewSelect>>"
+        return self.tree.bind(seq, func, add) if add else self.tree.bind(seq, func)
+
+    def pack(self, *args, **kw):
+        return self.tree.pack(*args, **kw)
+
+    def size(self):
+        return len(self._ids)
+
+    def see(self, index):
+        if 0 <= int(index) < len(self._ids):
+            self.tree.see(self._ids[int(index)])
+
+
+def _enable_drag_drop(window, on_paths):
+    """Windows 原生拖放（WM_DROPFILES），不引第三方 DLL。
+
+    tkinter 本身没有拖放；tkdnd 需要额外分发 DLL，这里用 ctypes 直接子类化窗口过程。
+    任何一步失败都返回 False，界面其余功能不受影响（拖不进来就点"添加文件"）。
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+        user32.GetParent.restype = wintypes.HWND
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.CallWindowProcW.restype = ctypes.c_longlong
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, ctypes.c_uint,
+                                           ctypes.c_ulonglong, ctypes.c_longlong]
+        shell32.DragQueryFileW.restype = ctypes.c_uint
+        shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                           ctypes.c_wchar_p, ctypes.c_uint]
+        shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+
+        hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+        shell32.DragAcceptFiles(hwnd, True)
+
+        holder = {"old": None}
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, wintypes.HWND, ctypes.c_uint,
+                                     ctypes.c_ulonglong, ctypes.c_longlong)
+
+        def _callback(h, msg, wparam, lparam):
+            if msg == 0x0233:                      # WM_DROPFILES
+                try:
+                    count = shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)
+                    paths = []
+                    for i in range(count):
+                        n = shell32.DragQueryFileW(wparam, i, None, 0)
+                        buf = ctypes.create_unicode_buffer(n + 1)
+                        shell32.DragQueryFileW(wparam, i, buf, n + 1)
+                        paths.append(buf.value)
+                    shell32.DragFinish(wparam)
+                    if paths:
+                        window.after(0, lambda: on_paths(paths))
+                except Exception:      # noqa: BLE001 - 回调里绝不能再抛
+                    pass
+                return 0
+            return user32.CallWindowProcW(holder["old"], h, msg, wparam, lparam)
+
+        handler = WNDPROC(_callback)
+        old = user32.SetWindowLongPtrW(hwnd, -4, ctypes.cast(handler, ctypes.c_void_p))
+        if not old:
+            return False
+        holder["old"] = old
+        window._drop_handler = handler            # 保持引用，避免被 GC
+        window._drop_old_proc = old
+        return True
+    except Exception:      # noqa: BLE001
+        return False
+
+
+_RECENT_KEY = "recent_files"
+_RECENT_MAX = 10
+
+
+def recent_files():
+    """最近打开过的文件（设置文件里的 JSON 列表，最多 10 条）。"""
+    raw = str(_load_settings().get(_RECENT_KEY) or "").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    out = []
+    for p in data:
+        if isinstance(p, str) and p and p not in out:
+            out.append(p)
+    return out[:_RECENT_MAX]
+
+
+def remember_recent(paths):
+    """把刚打开的文件置顶到"最近打开"，并写回设置文件。"""
+    keep = []
+    for p in list(paths) + recent_files():
+        if isinstance(p, str) and p and p not in keep:
+            keep.append(p)
+    keep = keep[:_RECENT_MAX]
+    data = _load_settings()
+    data[_RECENT_KEY] = json.dumps(keep, ensure_ascii=False)
+    return _save_settings(data)
+
+
+def _file_row_detail(path):
+    """文件表三列的显示内容：类型 / 大小 / 状态（状态先留空，转换时再填）。"""
+    ext = os.path.splitext(str(path))[1].lower().lstrip(".")
+    try:
+        size = os.path.getsize(str(path))
+        text = format_mb(size) if size >= 1024 else "%d B" % size
+    except OSError:
+        text = "-"
+    return ext.upper() or "-", text, ""
+
+
+def _check_indicator_images(accent="#1a5fb4"):
+    """自绘勾选框图像：clam 主题默认把"已勾选"画成一个叉，看着像报错。"""
+    size = 15
+    # 这个函数在模块级，tkinter 只在各处函数内部按需 import，所以这里也局部导入
+    import tkinter as _tkin
+    off = _tkin.PhotoImage(width=size, height=size)
+    on = _tkin.PhotoImage(width=size, height=size)
+    for img, fill, mark in ((off, "#ffffff", False), (on, accent, True)):
+        img.put("#c9d3e0", to=(0, 0, size, 1))
+        img.put("#c9d3e0", to=(0, size - 1, size, size))
+        img.put("#c9d3e0", to=(0, 0, 1, size))
+        img.put("#c9d3e0", to=(size - 1, 0, size, size))
+        img.put(fill, to=(1, 1, size - 1, size - 1))
+    # 对勾（两段斜线）
+    for i, (x0, y0) in enumerate(((3, 7), (4, 8), (5, 9), (6, 8), (7, 7),
+                                  (8, 6), (9, 5), (10, 4))):
+        on.put("#ffffff", to=(x0, y0, x0 + 2, y0 + 2))
+    return off, on
+
+
 def _run_gui():
     import queue
     import threading
@@ -8334,9 +8634,9 @@ def _run_gui():
     class App(tk.Tk):
         def __init__(self):
             super().__init__()
-            self.title("拉曼光谱工具 · 转换 / 分析 / 鉴定")
+            self.title("晶体数据处理工具 · 光谱 / 衍射 / 结构")
             _apply_icon(self)
-            self.geometry("1220x780")
+            self.geometry("1280x860")
             self.minsize(1020, 680)
             self.files = []
             self.q = queue.Queue()
@@ -8366,18 +8666,86 @@ def _run_gui():
             self.hidden_peaks = {}
             self._view = None
             self._view_series = None
+            self._zoom = None          # 画布缩放范围（None = 自适应）
+            self._pan = None           # 中键拖动时的锚点
             self._build_style()
             self._build_ui()
+            on_language_change(self._after_language_change)
             self.after(100, self._poll)
             self._center()
 
         def _build_style(self):
             style = ttk.Style(self)
+            # 用 clam：它允许完全自绘（背景、圆角、悬停色都能设）。
+            # vista 主题由系统绘制，改 background/foreground 基本无效，
+            # 上一版"看起来没变"就是这个原因。
             try:
-                style.theme_use("vista")
-            except tk.TclError:
                 style.theme_use("clam")
+            except tk.TclError:
+                pass
             style.configure("Big.TButton", font=("Microsoft YaHei UI", 11, "bold"), padding=8)
+            # 顶部工具栏：比默认按钮扁一点、留白少一点，一行塞得下 7 个入口
+            style.configure("Tool.TButton", font=("Microsoft YaHei UI", 9), padding=(10, 4))
+            style.configure("ToolAccent.TButton", font=("Microsoft YaHei UI", 10, "bold"),
+                            padding=(14, 5))
+
+            # ---- 视觉层：把默认灰窗口换成浅色"卡片"界面 ----
+            # 默认 ttk 主题在 Windows 上是一整片灰，控件贴得很紧，看不出层级。
+            # 这里只改样式、不改控件树：背景浅灰、卡片白、选中项用蓝色强调。
+            ACCENT = "#1a5fb4"
+            BG = "#eef1f6"
+            CARD = "#ffffff"
+            try:
+                self.configure(background=BG)
+            except Exception:
+                pass
+            style.configure("TFrame", background=BG)
+            style.configure("Card.TFrame", background=CARD)
+            style.configure("TLabel", background=BG, foreground="#1f2937")
+            style.configure("Card.TLabel", background=CARD, foreground="#1f2937")
+            style.configure("Hint.TLabel", background=CARD, foreground="#6b7280",
+                            font=("Microsoft YaHei UI", 8))
+            # 卡片：所有 Labelframe 统一白底 + 细边 + 蓝色小标题
+            style.configure("TLabelframe", background=CARD, bordercolor="#d7dee8",
+                            relief="solid", borderwidth=1)
+            style.configure("TLabelframe.Label", background=CARD, foreground=ACCENT,
+                            font=("Microsoft YaHei UI", 9, "bold"), padding=(2, 2))
+            style.configure("TButton", background="#ffffff", foreground="#1f2937",
+                            bordercolor="#cfd8e3", relief="flat", padding=(10, 5))
+            style.map("TButton",
+                      background=[("active", "#e8eef7"), ("pressed", "#dbe6f5")],
+                      bordercolor=[("active", ACCENT)])
+            # clam 的勾选框默认画成一个叉，看着像报错；换成自绘的方框 + 蓝底白勾
+            try:
+                _off, _on = _check_indicator_images(ACCENT)
+                self._chk_images = (_off, _on)      # 保引用，别被 GC
+                style.element_create("Card.indicator", "image", _off,
+                                     ("selected", _on), border=0, sticky="w")
+                style.layout("TCheckbutton", [
+                    ("Checkbutton.padding", {"sticky": "nswe", "children": [
+                        ("Card.indicator", {"side": "left", "sticky": ""}),
+                        ("Checkbutton.focus", {"side": "left", "sticky": "w",
+                                               "children": [
+                                                   ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+            except Exception as exc:      # noqa: BLE001 - 自定义失败就退回默认样式
+                self._chk_error = "%s: %s" % (type(exc).__name__, exc)
+            style.configure("TCheckbutton", background=CARD, font=("Microsoft YaHei UI", 9),
+                            padding=(2, 4))
+            style.map("TCheckbutton", background=[("active", CARD)])
+            style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(6, 6, 6, 0))
+            style.configure("TNotebook.Tab", font=("Microsoft YaHei UI", 10),
+                            padding=(18, 8), background="#e3e8f0", foreground="#374151")
+            style.map("TNotebook.Tab",
+                      background=[("selected", CARD)],
+                      foreground=[("selected", ACCENT)],
+                      expand=[("selected", (1, 1, 1, 0))])
+            style.configure("Treeview", background=CARD, fieldbackground=CARD,
+                            rowheight=24, borderwidth=0)
+            style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"),
+                            background="#f1f4f9", relief="flat")
+            style.configure("Tool.TButton", background=CARD, padding=(12, 5))
+            style.configure("ToolAccent.TButton", background=ACCENT, foreground="#ffffff",
+                            font=("Microsoft YaHei UI", 10, "bold"), padding=(18, 6))
             style.configure("TButton", font=("Microsoft YaHei UI", 9), padding=5)
             style.configure("TLabel", font=("Microsoft YaHei UI", 9))
             style.configure("TCheckbutton", font=("Microsoft YaHei UI", 9))
@@ -8390,17 +8758,88 @@ def _run_gui():
             y = max(0, (self.winfo_screenheight() - h) // 3)
             self.geometry("+%d+%d" % (x, y))
 
+        def _build_toolbar(self):
+            """顶部工具栏：把最常用的动作放到固定位置，不再去菜单里翻。
+
+            按钮文案沿用左侧栏已有的「添加文件 / 添加文件夹 / 开始转换」，
+            免得同一个动作出现两种叫法；快捷键写在悬停提示里。
+            """
+            bar = ttk.Frame(self)
+            bar.pack(fill="x", padx=8, pady=(6, 2))
+
+            def add(text, command, key="", style="Tool.TButton"):
+                btn = ttk.Button(bar, text=text, command=command, style=style)
+                btn.pack(side="left", padx=(0, 4))
+                if key:
+                    _attach_tooltip(btn, key)
+                return btn
+
+            add(T("添加文件"), self.add_files, T("Ctrl+O"))
+            add(T("添加文件夹"), self.add_folder, T("Ctrl+Shift+O"))
+            ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=(4, 8))
+            self.tool_run = add(T("开始转换"), self.start_convert, "F5", "ToolAccent.TButton")
+            ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=(4, 8))
+            add(T("保存为 PNG"), self.save_preview_png, T("Ctrl+S"))
+            add(T("分析报告"), self.tool_report)
+            # 晶体结构这一组常用动作放一起：视图 / 在线检索 / 衍射比对
+            add(T("结构视图…"), self.open_structure, T("Ctrl+Shift+C"))
+            add(T("在线检索…"), self.open_struct_search)
+            add(T("衍射比对…"), self.open_xrd_tool, T("Ctrl+Shift+X"))
+            add(T("设置…"), self.open_advanced)
+
+            self.sel_var = tk.StringVar(value="")
+            ttk.Label(bar, textvariable=self.sel_var, foreground="#666").pack(side="right")
+
+            # 快捷键：绑在顶层窗口上，输入框里按也有效（这几个组合键不在文本编辑里用）
+            self.bind_all("<Control-o>", lambda _e: (self.add_files(), "break")[1])
+            self.bind_all("<Control-O>", lambda _e: (self.add_folder(), "break")[1])
+            self.bind_all("<F5>", lambda _e: (self.start_convert(), "break")[1])
+            self.bind_all("<Control-s>", lambda _e: (self.save_preview_png(), "break")[1])
+            self.bind_all("<Control-Key-0>", lambda _e: (self.reset_zoom(), "break")[1])
+            self.bind_all("<Control-X>", lambda _e: (self.open_xrd_tool(), "break")[1])
+            self.bind_all("<Control-S>", lambda _e: (self.open_structure(), "break")[1])
+
+        def _after_language_change(self):
+            """切语言后重算动态文案（静态控件由 apply_language 负责）。"""
+            try:
+                self._update_sel_label()
+                self._update_set_summary()
+            except Exception:      # noqa: BLE001
+                pass
+            try:
+                if self.files and self._last_draw is not None:
+                    self.preview_selected()      # 信息行是画的时候生成的，重跑一次
+            except Exception:      # noqa: BLE001
+                pass
+
+        def _update_sel_label(self):
+            """工具栏右侧的"已选 N 个"提示，跟着选中变化。"""
+            try:
+                n = len(self.listbox.curselection())
+                total = len(self.files)
+            except Exception:      # noqa: BLE001
+                return
+            if not total:
+                self.sel_var.set(T("还没有添加文件"))
+            elif n:
+                self.sel_var.set(T("已选 %d / 共 %d 个") % (n, total))
+            else:
+                self.sel_var.set(T("共 %d 个文件") % total)
+
         def _build_ui(self):
             self._build_menu()
+            self._build_toolbar()
             pane = ttk.PanedWindow(self, orient="horizontal")
             pane.pack(fill="both", expand=True)
             left = ttk.Frame(pane)
             right = ttk.Frame(pane)
-            pane.add(left, weight=3)
-            pane.add(right, weight=2)
+            # 图表优先：左栏给操作、右栏给图（原来 3:2，图被挤得只剩一半）
+            pane.add(left, weight=2)
+            pane.add(right, weight=3)
 
             self._build_left(left)
             self._build_right(right)
+            self._drag_drop_ok = _enable_drag_drop(self, self._on_drop_paths)
             self._toggle_dir()
             self._toggle_header()
             self._log(T("① 可读：.jws / .csv / .spc / .jdx / .txt / .xlsx；可出 Excel(图表) / PNG / CSV / 峰列表 / 峰拟合 / JCAMP-DX。"))
@@ -8422,6 +8861,8 @@ def _run_gui():
             fm = tk.Menu(bar, tearoff=0)
             fm.add_command(label="添加文件…", command=self.add_files)
             fm.add_command(label="添加文件夹…", command=self.add_folder)
+            self.recent_menu = tk.Menu(fm, tearoff=0)
+            fm.add_cascade(label=T("最近打开"), menu=self.recent_menu)
             fm.add_separator()
             fm.add_command(label="批处理文件夹…（预处理 + 峰表 + 出图 + 汇总）",
                            command=self.open_batch)
@@ -8430,6 +8871,7 @@ def _run_gui():
             fm.add_command(label="晶体结构视图（CIF）…", command=self.open_structure)
             fm.add_command(label="结构库在线检索（COD / AMCSD / RRUFF）…",
                            command=self.open_struct_search)
+            fm.add_command(label="衍射模拟与比对（XRD）…", command=self.open_xrd_tool)
             fm.add_separator()
             fm.add_command(label="退出", command=self.destroy)
             bar.add_cascade(label="文件", menu=fm)
@@ -8519,7 +8961,7 @@ def _run_gui():
 
         def open_manual(self):
             win = tk.Toplevel(self)
-            win.title("使用说明书 · 拉曼光谱工具")
+            win.title("使用说明书 · 晶体数据处理工具")
             win.transient(self)
             win.geometry("1060x760")
             win.minsize(860, 580)
@@ -8591,7 +9033,7 @@ def _run_gui():
                     toc.insert("end", title)
                 cur_lang[0] = code
                 lang_btn.configure(text="中文" if code == "en" else "English")
-                win.title(T("使用说明书 · 拉曼光谱工具"))
+                win.title(T("使用说明书 · 晶体数据处理工具"))
 
             def switch_manual_lang():
                 load("en" if cur_lang[0] == "zh" else "zh")
@@ -8649,7 +9091,7 @@ def _run_gui():
         def _export_manual(self):
             path = filedialog.asksaveasfilename(
                 title=T("导出说明书"), defaultextension=".txt",
-                initialfile="拉曼光谱工具_使用说明.txt",
+                initialfile="晶体数据处理工具_使用说明.txt",
                 filetypes=[(T("文本文件"), "*.txt"), (T("所有文件"), "*.*")])
             if not path:
                 return
@@ -8670,7 +9112,7 @@ def _run_gui():
         def _about(self):
             messagebox.showinfo(
                 "关于",
-                T("拉曼光谱工具 · Raman Spectrum Toolkit") + "\n"
+                T("晶体数据处理工具 · Crystal Data Toolkit") + "\n"
                 + T("（JASCO .jws 光谱转换 · 拉曼峰分析 · 矿物鉴定）") + "\n\n"
                 + T("读入：.jws / .csv / .spc / .jdx / .txt / .xlsx") + "\n"
                 + T("输出：Excel（含图表）/ PNG / CSV / 峰列表 / 峰拟合 / JCAMP-DX") + "\n"
@@ -8682,33 +9124,104 @@ def _run_gui():
                 + T("版本：%s") % _MANUAL_VERSION)
 
         def _build_left(self, root):
+            """左侧工作台：四个选项卡，把"检索 / 结构 / 分析"从二级菜单提到一级。
+
+            参考同类工具（Origin 的项目浏览器、DIFFRAC.EVA 的数据树 + 工具条）：
+            高频入口应当常驻可见、一次点击可达，而不是折叠在菜单里。
+            """
+            nb = ttk.Notebook(root)
+            nb.pack(fill="both", expand=True, padx=6, pady=6)
+            self.left_nb = nb
+
+            files_tab = ttk.Frame(nb)
+            nb.add(files_tab, text=T("文件"))
+            self._build_left_files(files_tab)
+
+            search_tab = ttk.Frame(nb)
+            nb.add(search_tab, text=T("检索"))
+            self._tab_button(search_tab, T("在线检索谱库（ROD / RRUFF）…"),
+                             T("按矿物名或编号在线找参考谱，可批量下载"),
+                             self.open_db_search)
+            self._tab_button(search_tab, T("未知谱全库鉴定…"),
+                             T("拿实测峰位在整个参考库里比对，给候选矿物"),
+                             self.open_identify)
+            self._tab_button(search_tab, T("结构库在线检索（COD / AMCSD / RRUFF）…"),
+                             T("按矿物名或化学式找 CIF，下载后直接看三维"),
+                             self.open_struct_search)
+            self._tab_button(search_tab, T("RRUFF 数据源（拉曼 / 红外 / XRD / 成分）…"),
+                             T("管理本地 RRUFF 数据包，离线检索"),
+                             self.open_rruff)
+
+            struct_tab = ttk.Frame(nb)
+            nb.add(struct_tab, text=T("结构"))
+            self._tab_button(struct_tab, T("晶体结构视图（CIF）…"),
+                             T("旋转缩放、量键长、导出三视图"),
+                             self.open_structure)
+            self._tab_button(struct_tab, T("衍射模拟与比对（XRD）…"),
+                             T("由结构算模拟谱，或与实测谱做峰位比对"),
+                             self.open_xrd_tool)
+            self._tab_button(struct_tab, T("重建结构库索引"),
+                             T("导入过旧版？按磁盘上的 CIF 重新登记矿物名"),
+                             self._reindex_structures)
+
+            tools_tab = ttk.Frame(nb)
+            nb.add(tools_tab, text=T("分析"))
+            for label, desc, cmd in (
+                    (T("峰拟合（选中文件）"), T("高斯 / 洛伦兹 / 伪 Voigt，含 R²"), self.tool_fit),
+                    (T("配对比较（手动 / 自动）…"), T("实测谱 ↔ 标准谱，峰位匹配 F1"), self.tool_pair_manual),
+                    (T("聚类分析 + 主成分…"), T("看一组谱分成几类"), self.tool_cluster),
+                    (T("二维成像热图…"), T("按点位画强度/峰位分布"), self.tool_map),
+                    (T("多数据图叠加…"), T("多条谱叠在一起比"), self.tool_overlay),
+                    (T("瀑布图"), T("纵向错开看有哪些峰"), self.tool_waterfall),
+                    (T("批处理文件夹…"), T("整目录预处理 + 峰表 + 出图 + 汇总"), self.open_batch),
+                    (T("导出分析报告…"), T("自包含 HTML，可打印"), self.tool_report)):
+                self._tab_button(tools_tab, label, desc, cmd)
+
+        def _tab_button(self, parent, title, desc, command):
+            """选项卡里的"动作卡片"：标题 + 一句说明，整块可点、悬停变蓝边。
+
+            ttk.Button 在 clam 主题下是白底无边的窄条，一列摆开像张表格；
+            用小卡片更清楚"这是一个入口"，也更好点。
+            """
+            card = tk.Frame(parent, background="#ffffff", highlightthickness=1,
+                            highlightbackground="#cfd8e3", cursor="hand2")
+            card.pack(fill="x", padx=8, pady=(8, 0))
+            head = tk.Label(card, text=title, background="#ffffff", foreground="#1a5fb4",
+                            anchor="w", justify="left", cursor="hand2",
+                            font=("Microsoft YaHei UI", 10, "bold"))
+            head.pack(fill="x", padx=10, pady=(7, 0))
+            note = tk.Label(card, text=desc, background="#ffffff", foreground="#6b7280",
+                            anchor="w", justify="left", cursor="hand2", wraplength=300,
+                            font=("Microsoft YaHei UI", 8))
+            note.pack(fill="x", padx=10, pady=(1, 7))
+            for widget in (card, head, note):
+                widget.bind("<Button-1>", lambda _e: command())
+                widget.bind("<Enter>",
+                            lambda _e: card.configure(highlightbackground="#1a5fb4"))
+                widget.bind("<Leave>",
+                            lambda _e: card.configure(highlightbackground="#cfd8e3"))
+            return card
+
+
+        def _reindex_structures(self):
+            if structure_import is None:
+                messagebox.showwarning(T("结构视图不可用"), T("缺少 structure_import.py。"))
+                return
+            try:
+                structure_import.configure(data_root)
+                rep = structure_import.rebuild_index()
+                self._log(T("结构库索引已重建：%d 个文件。") % rep.get("count", 0))
+            except Exception as exc:      # noqa: BLE001
+                self._log(T("重建索引失败：%s") % exc)
+
+        def _build_left_files(self, root):
             top = ttk.Frame(root)
             top.pack(fill="x", padx=10, pady=(10, 4))
             ttk.Label(top, text="① 选择文件：.jws 转数据/图表，.csv 转图片（可多选或整个文件夹）",
                       font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
 
-            mid = ttk.Frame(root)
-            mid.pack(fill="both", expand=True, padx=10)
-            left = ttk.Frame(mid)
-            left.pack(side="left", fill="both", expand=True)
-            self.listbox = tk.Listbox(left, selectmode="extended", activestyle="none",
-                                      font=("Microsoft YaHei UI", 9), height=8,
-                                      exportselection=False)
-            sb = ttk.Scrollbar(left, orient="vertical", command=self.listbox.yview)
-            self.listbox.configure(yscrollcommand=sb.set)
-            self.listbox.bind("<<ListboxSelect>>", self._on_select)
-            self.listbox.pack(side="left", fill="both", expand=True)
-            sb.pack(side="left", fill="y")
-
-            btns = ttk.Frame(mid)
-            btns.pack(side="left", fill="y", padx=(8, 0))
-            ttk.Button(btns, text="添加文件", command=self.add_files).pack(fill="x", pady=2)
-            ttk.Button(btns, text="添加文件夹", command=self.add_folder).pack(fill="x", pady=2)
-            ttk.Button(btns, text="移除选中", command=self.remove_selected).pack(fill="x", pady=2)
-            ttk.Button(btns, text="清空列表", command=self.clear_files).pack(fill="x", pady=2)
-            ttk.Separator(btns, orient="horizontal").pack(fill="x", pady=6)
-            ttk.Button(btns, text="使用说明", command=self.open_manual).pack(fill="x", pady=2)
-
+            # 文件表区域改到 ②③ 之后创建（见下方 _list_area），
+            # 这样窗口变矮时优先压缩文件表，而不是把「开始转换」挤到屏幕外。
             out = ttk.LabelFrame(root, text="② 输出位置")
             out.pack(fill="x", padx=10, pady=6)
             self.same_dir = tk.BooleanVar(value=True)
@@ -8768,15 +9281,80 @@ def _run_gui():
             self.progress = ttk.Progressbar(run, mode="determinate")
             self.progress.pack(side="left", fill="x", expand=True, padx=10)
             ttk.Button(run, text="打开输出目录", command=self.open_out_dir).pack(side="left")
+            # 日志开关放在这一行右侧，省一整行（1220×780 下本来就差这几十像素）
+            self.log_toggle = ttk.Button(run, text=T("运行日志 ▸"), style="Tool.TButton")
+            self.log_toggle.pack(side="right")
 
-            logf = ttk.LabelFrame(root, text="④ 运行日志")
-            logf.pack(fill="both", expand=True, padx=10, pady=(2, 10))
+            # 文件表区域：放在 ②③ 与「开始转换」之后创建，窗口变矮时优先压缩它，
+            # 而不是把下面的按钮挤出屏幕（pack 后创建的控件先让位）。
+            mid = ttk.Frame(root)
+            mid.pack(fill="both", expand=True, padx=10)
+            left = ttk.Frame(mid)
+            left.pack(side="left", fill="both", expand=True)
+            # 筛选框：只影响可见行，不动已加入的文件与选中语义
+            frow = ttk.Frame(left)
+            frow.pack(side="top", fill="x", pady=(0, 4))
+            ttk.Label(frow, text=T("筛选：")).pack(side="left")
+            self.filter_var = tk.StringVar()
+            fil = ttk.Entry(frow, textvariable=self.filter_var)
+            fil.pack(side="left", fill="x", expand=True)
+            ttk.Button(frow, text=T("清空"), width=5,
+                       command=lambda: self.filter_var.set("")).pack(side="left", padx=(4, 0))
+            self.filter_var.trace_add("write", lambda *a: self._apply_filter())
+
+            # 文件表换成 Treeview（能显示类型/大小/状态、可排序可筛选），
+            # 外面套 _FileListAdapter，保持 Listbox 的调用语义不变。
+            self.tree = ttk.Treeview(left, columns=("name", "kind", "size", "status"),
+                                     show="headings", selectmode="extended", height=8)
+            for col, title, width, anchor in (
+                    ("name", T("文件名"), 250, "w"), ("kind", T("类型"), 46, "center"),
+                    ("size", T("大小"), 70, "e"), ("status", T("状态"), 66, "center")):
+                self.tree.heading(col, text=title)
+                self.tree.column(col, width=width, anchor=anchor, stretch=(col == "name"))
+            self.tree.tag_configure("done", foreground="#1a7f37")
+            self.tree.tag_configure("failed", foreground="#c0392b")
+            sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=sb.set)
+            self.listbox = _FileListAdapter(self.tree, detail=_file_row_detail)
+            self.listbox.bind("<<ListboxSelect>>", self._on_select)
+            self.tree.pack(side="left", fill="both", expand=True)
+            sb.pack(side="left", fill="y")
+            self.tree.bind("<Button-3>", self._on_tree_menu)
+
+            btns = ttk.Frame(mid)
+            btns.pack(side="left", fill="y", padx=(8, 0))
+            ttk.Button(btns, text="添加文件", command=self.add_files).pack(fill="x", pady=2)
+            ttk.Button(btns, text="添加文件夹", command=self.add_folder).pack(fill="x", pady=2)
+            ttk.Button(btns, text="移除选中", command=self.remove_selected).pack(fill="x", pady=2)
+            ttk.Button(btns, text="清空列表", command=self.clear_files).pack(fill="x", pady=2)
+            ttk.Separator(btns, orient="horizontal").pack(fill="x", pady=6)
+            ttk.Button(btns, text="使用说明", command=self.open_manual).pack(fill="x", pady=2)
+            self._log_open = tk.BooleanVar(value=True)
+            logf = ttk.LabelFrame(root, text=T("④ 运行日志"))
+            # 默认收起（见 _log_open），点标题展开
+
+            def toggle_log():
+                if self._log_open.get():
+                    self._log_open.set(False)
+                    logf.pack_forget()
+                    self.log_toggle.configure(text=T("运行日志 ▸"))
+                else:
+                    self._log_open.set(True)
+                    logf.pack(fill="both", expand=True, padx=10, pady=(2, 10))
+                    self.log_toggle.configure(text=T("运行日志 ▾"))
+
+            self.log_toggle.configure(command=toggle_log)
             self.log = tk.Text(logf, height=7, font=("Consolas", 9), wrap="word",
                                state="disabled", background="#fbfbfb")
             lsb = ttk.Scrollbar(logf, orient="vertical", command=self.log.yview)
             self.log.configure(yscrollcommand=lsb.set)
             self.log.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
             lsb.pack(side="left", fill="y", pady=6, padx=(0, 6))
+            # 版面顺序恢复成"①选文件 → ②输出 → ③表头 → 开始转换 → ④日志"：
+            # 文件表本来就是最后创建的（先让出固定高度），这里把它挪回最上面，
+            # 但不再允许它纵向扩张，剩下的空间留给日志。
+            mid.pack_configure(before=out, expand=False)
+            logf.pack(fill="both", expand=True, padx=10, pady=(2, 10))
 
         def _build_right(self, root):
             box = ttk.LabelFrame(root, text="光谱预览")
@@ -8789,14 +9367,35 @@ def _run_gui():
             ttk.Button(bar, text="CSV→图片", command=self.csv_to_png).pack(side="left")
             ttk.Button(bar, text="保存为 PNG", command=self.save_preview_png).pack(side="left", padx=6)
             ttk.Button(bar, text="清空视图", command=self.clear_preview).pack(side="left")
-            ttk.Button(bar, text="结构视图…",
-                       command=self.open_structure).pack(side="left", padx=(8, 0))
+            # 结构视图在顶部工具栏、左侧"结构"页和菜单里都有，这里不再重复，
+            # 否则这一行在窄窗口下会被裁掉半个按钮。
             self.info_var = tk.StringVar(value=T("尚未选择文件"))
             ttk.Label(box, textvariable=self.info_var, foreground="#555",
                       font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=10)
 
-            setf = ttk.LabelFrame(box, text="图表设置")
-            setf.pack(fill="x", padx=8, pady=(2, 0))
+            # 图表设置收进可折叠区：默认收起，把画布面积让出来；标题行给一行摘要
+            setbar = ttk.Frame(box)
+            setbar.pack(fill="x", padx=8, pady=(2, 0))
+            self._set_open = tk.BooleanVar(value=False)
+            self.set_toggle = ttk.Button(setbar, text=T("图表设置 ▾"), style="Tool.TButton")
+            self.set_toggle.pack(side="left")
+            self.set_summary = tk.StringVar(value="")
+            ttk.Label(setbar, textvariable=self.set_summary, foreground="#666").pack(
+                side="left", padx=(8, 0))
+
+            setf = ttk.LabelFrame(box, text=T("图表设置"))
+
+            def toggle_settings():
+                if self._set_open.get():
+                    self._set_open.set(False)
+                    setf.pack_forget()
+                    self.set_toggle.configure(text=T("图表设置 ▾"))
+                else:
+                    self._set_open.set(True)
+                    setf.pack(fill="x", padx=8, pady=(2, 0), after=setbar)
+                    self.set_toggle.configure(text=T("图表设置 ▴"))
+
+            self.set_toggle.configure(command=toggle_settings)
             ttk.Label(setf, text="横坐标刻度间隔：").grid(row=0, column=0, sticky="w", padx=(6, 0),
                                                         pady=(6, 2))
             self.xstep_var = tk.StringVar(value="200")
@@ -8848,12 +9447,30 @@ def _run_gui():
             for var in (self.xstep_var, self.xstart_var, self.peakdist_var):
                 var.trace_add("write", lambda *a: self._refresh_preview())
 
+            # 先把底部工具条占好位置，再让画布吃掉剩余空间；
+            # 反过来的话窄窗口下它会被画布挤到窗口外面看不见。
+            viewbar = ttk.Frame(box)
+            viewbar.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
             self.canvas = tk.Canvas(box, background="white", highlightthickness=1,
                                     highlightbackground="#c9c9c9", cursor="crosshair")
-            self.canvas.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+            self.canvas.pack(fill="both", expand=True, padx=8, pady=(4, 2))
+            ttk.Button(viewbar, text=T("适应窗口"), style="Tool.TButton",
+                       command=self.reset_zoom).pack(side="left")
+            ttk.Button(viewbar, text=T("保存为 PNG"), style="Tool.TButton",
+                       command=self.save_preview_png).pack(side="left", padx=6)
+            ttk.Label(viewbar, text=T("滚轮缩放 · Shift+滚轮纵轴 · 中键拖动平移 · Ctrl+0 复位"),
+                      foreground="#888", font=("Microsoft YaHei UI", 8)).pack(side="right")
             self.canvas.bind("<Configure>", self._on_canvas_resize)
             self.canvas.bind("<Button-1>", self.add_manual_peak)
             self.canvas.bind("<Button-3>", self.remove_annotated_peak)
+            # 缩放/平移/读数：只占滚轮与中键，左键补峰、右键删峰的语义不动
+            self.canvas.bind("<MouseWheel>", self._on_wheel)
+            self.canvas.bind("<Shift-MouseWheel>", self._on_shift_wheel)
+            self.canvas.bind("<Button-2>", self._pan_start)
+            self.canvas.bind("<B2-Motion>", self._pan_move)
+            self.canvas.bind("<ButtonRelease-2>", self._pan_end)
+            self.canvas.bind("<Motion>", self._on_hover)
+            self.canvas.bind("<Leave>", lambda _e: self.canvas.delete("hover"))
             self._draw(None, "", "")
 
         def _toggle_dir(self):
@@ -9270,6 +9887,14 @@ def _run_gui():
                     self.files.append(p)
                     self.listbox.insert("end", p)
                     added += 1
+            if added:
+                try:
+                    remember_recent(self.files)
+                    self._refresh_recent_menu()
+                    self._apply_filter()
+                    self._update_sel_label()
+                except Exception:      # noqa: BLE001
+                    pass
             return added
 
         def add_files(self):
@@ -9328,7 +9953,102 @@ def _run_gui():
                 self.cache[path] = spec
             return spec
 
+        def _refresh_recent_menu(self):
+            """最近打开菜单：每次打开文件后重建，路径失效的自动跳过并清掉。"""
+            m = getattr(self, "recent_menu", None)
+            if m is None:
+                return
+            try:
+                m.delete(0, "end")
+            except tk.TclError:
+                return
+            items = [p for p in recent_files() if os.path.isfile(p)]
+            if not items:
+                m.add_command(label=T("（还没有打开过文件）"), state="disabled")
+                return
+            for p in items:
+                label = "%s  —  %s" % (os.path.basename(p), os.path.dirname(p))
+                if len(label) > 72:
+                    label = label[:69] + "…"
+                m.add_command(label=label, command=lambda q=p: self._open_recent(q))
+            m.add_separator()
+            m.add_command(label=T("清除记录"), command=self._clear_recent)
+
+        def _open_recent(self, path):
+            if not os.path.isfile(path):
+                messagebox.showwarning(T("提示"), T("文件不存在：%s") % path)
+                self._refresh_recent_menu()
+                return
+            self._add_paths([path])
+            if path in self.files:
+                self.listbox.selection_clear(0, "end")
+                self.listbox.selection_set(self.files.index(path))
+                self.preview_selected()
+            self._refresh_recent_menu()
+
+        def _clear_recent(self):
+            data = _load_settings()
+            data.pop(_RECENT_KEY, None)
+            _save_settings(data)
+            self._refresh_recent_menu()
+
+        def _on_drop_paths(self, paths):
+            """拖进来的文件/文件夹：走与"添加"完全相同的通道。
+
+            只接收真实存在的路径——find_input_files 对"显式指定的文件"一律认账
+            （命令行需要这个语义），但拖进来一个已删除的文件会变成幽灵行。
+            """
+            existing = [p for p in paths if os.path.exists(p)]
+            added = self._add_paths(existing)
+            self._log(T("拖入 %d 项，新增 %d 个文件。") % (len(paths), added))
+
+        def _apply_filter(self):
+            """按关键字过滤可见行（不改变 self.files 与索引含义）。"""
+            text = (self.filter_var.get() if getattr(self, "filter_var", None) else "").strip().lower()
+            for iid in list(self.listbox._ids):
+                try:
+                    self.tree.detach(iid)
+                except tk.TclError:
+                    pass
+            shown = 0
+            for idx, path in enumerate(self.files):
+                if text and text not in os.path.basename(path).lower():
+                    continue
+                try:
+                    self.tree.move(self.listbox._ids[idx], "", "end")
+                    shown += 1
+                except (tk.TclError, IndexError):
+                    continue
+            return shown
+
+        def _on_tree_menu(self, event):
+            row = self.tree.identify_row(event.y)
+            if not row:
+                return
+            if row not in self.tree.selection():
+                self.tree.selection_set(row)
+            idx = self.listbox.curselection()
+            path = self.files[idx[0]] if idx and idx[0] < len(self.files) else None
+            m = tk.Menu(self, tearoff=0)
+            m.add_command(label=T("预览"), command=self.preview_selected)
+            if path:
+                m.add_command(label=T("在资源管理器中显示"),
+                              command=lambda: self._open_folder(os.path.dirname(path)))
+                m.add_command(label=T("复制路径"),
+                              command=lambda: (self.clipboard_clear(),
+                                               self.clipboard_append(path)))
+            m.add_separator()
+            m.add_command(label=T("从列表移除"), command=self.remove_selected)
+            try:
+                m.tk_popup(event.x_root, event.y_root)
+            finally:
+                m.grab_release()
+
         def _on_select(self, _event=None):
+            try:
+                self._update_sel_label()
+            except Exception:      # noqa: BLE001 - 只是提示文字
+                pass
             self.preview_selected()
 
         def preview_selected(self):
@@ -9366,7 +10086,7 @@ def _run_gui():
                         for c, (lab, xs, ys) in enumerate(rows):
                             series.append((lab, xs, ys, _PALETTE[(k + c) % len(_PALETTE)]))
                             ylabel = lab
-                        note = "%s   |   %d 列数据  ·  %d 点" % (
+                        note = T("%s   |   %d 列数据  ·  %d 点") % (
                             os.path.basename(p), len(rows), len(rows[0][1]) if rows else 0)
             except Exception as exc:
                 self._draw(None, "", "")
@@ -9472,6 +10192,25 @@ def _run_gui():
                                      values=list(style_map), width=10, state="readonly")
             style_box.grid(row=2, column=1, sticky="w", pady=2)
             style_box.bind("<<ComboboxSelected>>", lambda _e: redraw(supersample=2))
+            # 导出分辨率与图例文字：v2.8.1 起可在这里直接改
+            res_var = tk.StringVar(value="1600×1200")
+            ttk.Label(ctrls, text="分辨率：").grid(row=3, column=0, sticky="w", padx=(6, 0))
+            res_box = ttk.Combobox(ctrls, textvariable=res_var,
+                                   values=["1600×1200", "2400×1800", "3200×2400",
+                                           "4800×3600"],
+                                   width=11, state="readonly")
+            res_box.grid(row=3, column=1, sticky="w", pady=2)
+            legend_text_var = tk.StringVar(value="")
+            ttk.Label(ctrls, text="图例文字：").grid(row=4, column=0, sticky="w", padx=(6, 0))
+            legend_entry = ttk.Entry(ctrls, textvariable=legend_text_var)
+            legend_entry.grid(row=4, column=1, columnspan=2, sticky="we", padx=(0, 6))
+            ttk.Label(ctrls, text="例如 O=氧；Si=硅（留空用默认）", foreground="#888",
+                      font=("Microsoft YaHei UI", 8)).grid(row=5, column=0, columnspan=3,
+                                                           sticky="w", padx=(6, 0))
+            for var in (legend_text_var,):
+                var.trace_add("write", lambda *a: redraw(supersample=1))
+            res_box.bind("<<ComboboxSelected>>", lambda _e: redraw(supersample=2))
+
             info_var_show = tk.BooleanVar(value=True)
             ttk.Checkbutton(ctrls, text="显示信息行", variable=info_var_show,
                             command=lambda: redraw(supersample=2)).grid(
@@ -9487,6 +10226,27 @@ def _run_gui():
                            background="#f7f8fa")
             text.pack(fill="both", expand=True)
 
+            def export_size():
+                """导出分辨率：下拉里是"宽×高"，默认 1600×1200。"""
+                txt = str(res_var.get() or "").replace("×", "x").replace("*", "x")
+                parts = [p for p in txt.split("x") if p.strip().isdigit()]
+                if len(parts) == 2:
+                    return int(parts[0]), int(parts[1])
+                return 1600, 1200
+
+            def legend_label_map():
+                """把「O=氧; Si=硅」解析成图例文字覆盖表。"""
+                out = {}
+                for chunk in str(legend_text_var.get() or "").replace("；", ";").split(";"):
+                    if "=" not in chunk:
+                        continue
+                    key, _, val = chunk.partition("=")
+                    key = key.strip()
+                    val = val.strip()
+                    if key and val:
+                        out[key] = val
+                return out
+
             def current_opts(width, height, supersample=2, perspective=True):
                 return {"width": max(200, int(width)), "height": max(160, int(height)),
                         "yaw": state["yaw"], "pitch": state["pitch"],
@@ -9496,7 +10256,8 @@ def _run_gui():
                         "title_text": title_var.get().strip(),
                         "legend": legend_map.get(legend_var.get(), "right"),
                         "show_info": bool(info_var_show.get()),
-                        "style": style_map.get(style_var.get(), "ball")}
+                        "style": style_map.get(style_var.get(), "ball"),
+                        "legend_labels": legend_label_map()}
 
             def draw_overlay():
                 canvas.delete("pick")
@@ -9630,10 +10391,11 @@ def _run_gui():
                     filetypes=[(T("PNG 图片"), "*.png")])
                 if not name:
                     return
+                w, h = export_size()
                 try:
                     structurelib.render_structure(
                         name, model, title=os.path.splitext(os.path.basename(str(path)))[0],
-                        opts=current_opts(1600, 1200, supersample=2))
+                        opts=current_opts(w, h, supersample=2 if w <= 2400 else 1))
                 except Exception as exc:      # noqa: BLE001
                     messagebox.showerror(T("导出失败"), str(exc))
                     return
@@ -9645,11 +10407,13 @@ def _run_gui():
                     filetypes=[(T("PNG 图片"), "*.png")])
                 if not name:
                     return
+                w, h = export_size()
                 try:
                     structurelib.render_three_views(
                         name, model,
                         titles=[T("沿 a 轴"), T("沿 b 轴"), T("沿 c 轴")],
-                        opts={"panel_width": 520, "panel_height": 460})
+                        opts={"panel_width": max(520, w // 3),
+                              "panel_height": max(460, int(h * 0.92))})
                 except Exception as exc:      # noqa: BLE001
                     messagebox.showerror(T("导出失败"), str(exc))
                     return
@@ -9721,6 +10485,131 @@ def _run_gui():
             refresh_info()
             win.after(60, lambda: redraw(supersample=2))
             self._structure_win = win
+            return win
+
+        def open_xrd_tool(self, cif=None):
+            """衍射工具：由结构算模拟粉末谱，或与实测谱做峰位比对。
+
+            命令行一直有这两个能力（--xrd-sim / --xrd-measured），但界面上
+            以前够不着——这次给一个入口，两步操作就能出图或出结论。
+            """
+            if structurelib is None:
+                messagebox.showwarning(T("结构视图不可用"),
+                                        T("缺少 structurelib.py。"))
+                return None
+            win = tk.Toplevel(self)
+            win.title(T("衍射模拟与比对"))
+            win.geometry("760x520")
+            try:
+                win.transient(self)
+            except Exception:      # noqa: BLE001
+                pass
+
+            cif_var = tk.StringVar(value=str(cif or ""))
+            meas_var = tk.StringVar(value="")
+            status = tk.StringVar(value=T("选结构文件；要比对再选实测谱（两列文本/CSV）。"))
+
+            box = ttk.Frame(win)
+            box.pack(fill="x", padx=12, pady=(12, 6))
+
+            ttk.Label(box, text=T("结构文件（CIF）：")).grid(row=0, column=0, sticky="w")
+            ttk.Entry(box, textvariable=cif_var).grid(row=0, column=1, sticky="we", padx=6)
+            ttk.Button(box, text=T("浏览…"), command=lambda: pick(cif_var, T("结构文件"),
+                       "*.cif *.amc *.CIF")).grid(row=0, column=2)
+
+            ttk.Label(box, text=T("实测谱（可选）：")).grid(row=1, column=0, sticky="w", pady=(6, 0))
+            ttk.Entry(box, textvariable=meas_var).grid(row=1, column=1, sticky="we", padx=6,
+                                                      pady=(6, 0))
+            ttk.Button(box, text=T("浏览…"), command=lambda: pick(meas_var, T("实测谱"),
+                       "*.csv *.txt *.dat *.xy")).grid(row=1, column=2, pady=(6, 0))
+            box.columnconfigure(1, weight=1)
+
+            def pick(var, title, types):
+                p = filedialog.askopenfilename(title=title,
+                                               filetypes=[(title, types),
+                                                          (T("所有文件"), "*.*")])
+                if p:
+                    var.set(p)
+
+            def do_sim():
+                path = cif_var.get().strip()
+                if not os.path.isfile(path):
+                    status.set(T("先选一个结构文件。"))
+                    return
+                try:
+                    st = structurelib.parse_structure(path)
+                    model = structurelib.build_model(st)
+                    pat = structurelib.powder_pattern(model, two_theta=(5, 90))
+                except Exception as exc:      # noqa: BLE001
+                    status.set(T("模拟失败：%s") % exc)
+                    return
+                out = filedialog.asksaveasfilename(
+                    title=T("保存模拟衍射图"), defaultextension=".png",
+                    initialfile="%s_XRD.png" % os.path.splitext(os.path.basename(path))[0],
+                    filetypes=[("PNG", "*.png")])
+                if not out:
+                    return
+                try:
+                    structurelib.render_powder(out, pat,
+                                               title=T("模拟粉末衍射 · %s")
+                                               % (st.get("name") or ""))
+                except Exception as exc:      # noqa: BLE001
+                    status.set(T("出图失败：%s") % exc)
+                    return
+                text.insert("end", T("模拟衍射：%s（%d 条反射）→ %s\n")
+                            % (os.path.basename(path), pat["count"], out))
+                status.set(T("模拟完成：最强峰 2θ = %.2f°") % pat["labelled"][0]["two_theta"])
+
+            def do_match():
+                path = cif_var.get().strip()
+                meas = meas_var.get().strip()
+                if not (os.path.isfile(path) and os.path.isfile(meas)):
+                    status.set(T("比对需要同时选结构文件与实测谱。"))
+                    return
+                try:
+                    st = structurelib.parse_structure(path)
+                    model = structurelib.build_model(st)
+                    m = structurelib.read_powder_pattern(meas)
+                    lo = max(5.0, m["min"])
+                    hi = min(120.0, m["max"])
+                    sim = structurelib.powder_pattern(model, two_theta=(lo, hi))
+                    res = structurelib.match_powder(sim, m)
+                except Exception as exc:      # noqa: BLE001
+                    status.set(T("比对失败：%s") % exc)
+                    return
+                verdict = {"good": T("可信匹配"), "partial": T("部分匹配"),
+                           "poor": T("不匹配")}.get(res["verdict"], res["verdict"])
+                summary = T("r=%.3f · 命中 %d/%d · 零点 %.2f° · 判定：%s") % (
+                    res["r"], res["hit"], res["total"], res["shift"], verdict)
+                text.insert("end", summary + "\n")
+                status.set(summary)
+                out = filedialog.asksaveasfilename(
+                    title=T("保存比对图"), defaultextension=".png",
+                    initialfile="%s_比对.png" % os.path.splitext(os.path.basename(path))[0],
+                    filetypes=[("PNG", "*.png")])
+                if out:
+                    try:
+                        structurelib.render_xrd_match(
+                            out, m, sim, res,
+                            title=T("XRD 峰位比对 · %s") % (st.get("name") or ""))
+                        text.insert("end", T("比对图：%s\n") % out)
+                    except Exception as exc:      # noqa: BLE001
+                        text.insert("end", T("出比对图失败：%s\n") % exc)
+
+            btns = ttk.Frame(win)
+            btns.pack(fill="x", padx=12)
+            ttk.Button(btns, text=T("模拟衍射并出图"),
+                       command=do_sim).pack(side="left")
+            ttk.Button(btns, text=T("与实测比对"),
+                       command=do_match).pack(side="left", padx=8)
+            ttk.Button(btns, text=T("关闭"), command=win.destroy).pack(side="right")
+
+            ttk.Label(win, textvariable=status, foreground="#555").pack(
+                anchor="w", padx=14, pady=(8, 0))
+            text = tk.Text(win, height=10, wrap="word", font=("Microsoft YaHei UI", 9),
+                           relief="flat", background="#fbfbfb")
+            text.pack(fill="both", expand=True, padx=12, pady=(6, 12))
+            win.after(50, lambda: win.lift())
             return win
 
         def open_struct_search(self, query="", source="all"):
@@ -10829,6 +11718,82 @@ def _run_gui():
             self._draw([("A−B", grid, diff, _PALETTE[1])],
                        "A−B：%s − %s" % (name_a, name_b), _DEFAULT_X_HEADER, "强度差")
 
+        def reset_zoom(self):
+            """回到自适应范围（"适应窗口"按钮 / Ctrl+0 / 双击）。"""
+            self._zoom = None
+            self.canvas.delete("hover")
+            self._redraw()
+
+        def _wheel_zoom(self, event, axis="x"):
+            v = self._view
+            if not v:
+                return "break"
+            inside = v["ml"] <= event.x <= v["ml"] + v["pw"] and \
+                v["mt"] <= event.y <= v["mt"] + v["ph"]
+            if not inside:
+                return "break"
+            factor = 0.82 if event.delta > 0 else 1.22
+            zoom = self._zoom or {}
+            if axis == "x":
+                lo, hi = zoom.get("x") or (v["xmin"], v["xmax"])
+                anchor = lo + (event.x - v["ml"]) / v["pw"] * (hi - lo)
+                new = (anchor - (anchor - lo) * factor, anchor + (hi - anchor) * factor)
+                self._zoom = {"x": new, "y": zoom.get("y")}
+            else:
+                lo, hi = zoom.get("y") or (v["ymin"], v["ymax"])
+                anchor = lo + (v["mt"] + v["ph"] - event.y) / v["ph"] * (hi - lo)
+                new = (anchor - (anchor - lo) * factor, anchor + (hi - anchor) * factor)
+                self._zoom = {"x": zoom.get("x"), "y": new}
+            self._redraw()
+            return "break"
+
+        def _on_wheel(self, event):
+            return self._wheel_zoom(event, "x")
+
+        def _on_shift_wheel(self, event):
+            return self._wheel_zoom(event, "y")
+
+        def _pan_start(self, event):
+            v = self._view
+            if v:
+                self._pan = (event.x, event.y,
+                             (v["xmin"], v["xmax"]), (v["ymin"], v["ymax"]))
+            return "break"
+
+        def _pan_move(self, event):
+            if not getattr(self, "_pan", None) or not self._view:
+                return "break"
+            x0, y0, (xlo, xhi), (ylo, yhi) = self._pan
+            v = self._view
+            dx = (event.x - x0) / v["pw"] * (xhi - xlo)
+            dy = (event.y - y0) / v["ph"] * (yhi - ylo)
+            self._zoom = {"x": (xlo - dx, xhi - dx), "y": (ylo + dy, yhi + dy)}
+            self._redraw()
+            return "break"
+
+        def _pan_end(self, _event=None):
+            self._pan = None
+            return "break"
+
+        def _on_hover(self, event):
+            v = self._view
+            cv = self.canvas
+            cv.delete("hover")
+            if not v:
+                return
+            if not (v["ml"] <= event.x <= v["ml"] + v["pw"] and
+                    v["mt"] <= event.y <= v["mt"] + v["ph"]):
+                return
+            cv.create_line(event.x, v["mt"], event.x, v["mt"] + v["ph"],
+                           fill="#c8c8c8", dash=(2, 4), tags="hover")
+            cv.create_line(v["ml"], event.y, v["ml"] + v["pw"], event.y,
+                           fill="#c8c8c8", dash=(2, 4), tags="hover")
+            x = v["xmin"] + (event.x - v["ml"]) / v["pw"] * (v["xmax"] - v["xmin"])
+            y = v["ymin"] + (v["mt"] + v["ph"] - event.y) / v["ph"] * (v["ymax"] - v["ymin"])
+            cv.create_text(v["ml"] + v["pw"], v["mt"] - 6, anchor="se",
+                           text="x=%.1f   y=%.3g" % (x, y), fill="#444",
+                           font=("Consolas", 9), tags="hover")
+
         def _on_canvas_resize(self, _event=None):
             if self._resize_job:
                 self.after_cancel(self._resize_job)
@@ -10843,7 +11808,32 @@ def _run_gui():
 
         def _draw(self, series, title, xlabel, ylabel="Intensity"):
             self._last_draw = (series, title, xlabel, ylabel) if series else None
+            # 换了数据就回到自适应——否则上一张谱放大过，切到新谱会"看不见线"
+            self._zoom = None
             self._paint(series, title, xlabel, ylabel)
+            self._update_set_summary()
+
+        def _update_set_summary(self):
+            """折叠状态下的设置摘要：一行之内说清当前出图口径。"""
+            try:
+                p = self.current_plot_options()
+            except Exception:      # noqa: BLE001
+                return
+            parts = [T("刻度 %s") % self.xstep_var.get().strip()]
+            if p["show_grid"]:
+                parts.append(T("网格"))
+            if p["annotate_peaks"]:
+                parts.append(T("标注峰位"))
+            if p["show_y_ticks"]:
+                parts.append(T("纵轴数值"))
+            if p["peak_labels"]:
+                parts.append(T("峰位数值"))
+            legacy = {"right": T("图例：右侧"), "top": T("图例：上方"),
+                      "bottom": T("图例：下方"), "inside": T("图例：图内"),
+                      "none": T("图例：隐藏")}
+            parts.append(legacy.get(str(self.adv_values.get("legend_pos") or "right"),
+                                    T("图例：右侧")))
+            self.set_summary.set(" · ".join(parts))
 
         def _legend_measure(self):
             """画布预览里量文字宽度的函数（字号比 PNG 导出的那个小一号）。"""
@@ -10919,6 +11909,16 @@ def _run_gui():
                 pad = (plot_ymax - plot_ymin) * 0.06
                 plot_ymin -= pad
                 plot_ymax += pad
+            # 滚轮缩放/中键平移改的是这两个范围；_view 照旧由它们算，
+            # 所以"点击补峰"的坐标换算自动跟着缩放走，不用另改。
+            zoom = getattr(self, "_zoom", None)
+            if zoom:
+                zx = zoom.get("x")
+                zy = zoom.get("y")
+                if zx and zx[1] > zx[0]:
+                    plot_xmin, plot_xmax = zx
+                if zy and zy[1] > zy[0]:
+                    plot_ymin, plot_ymax = zy
 
             def sx(x):
                 return ml + (x - plot_xmin) / (plot_xmax - plot_xmin) * pw
@@ -12987,12 +13987,12 @@ def _run_gui():
     app.mainloop()
 
 
-_MANUAL_VERSION = "2.7"
-_MANUAL_TITLE = "拉曼光谱工具 · 使用说明书"
+_MANUAL_VERSION = "2.8"
+_MANUAL_TITLE = "晶体数据处理工具 · 使用说明书"
 _MANUAL_MARKER = "（说明书版本：%s）" % _MANUAL_VERSION
 _MANUAL_MARKER_EN = "(guide version: %s)" % _MANUAL_VERSION
 
-_MANUAL_HEAD = """拉曼光谱工具 · Raman Spectrum Toolkit  使用说明书
+_MANUAL_HEAD = """晶体数据处理工具 · Crystal Data Toolkit  使用说明书
 （JASCO .jws 光谱转换 · 拉曼峰分析 · 矿物鉴定）
 """ + _MANUAL_MARKER + """
 ============================================================
@@ -13605,7 +14605,6 @@ IT 号||IT number
 ! 模拟衍射失败：%s||  ! simulated diffraction failed: %s
 结构库检索||Structure database search
 关键词（矿物名或化学式）||Keyword (mineral name or formula)
-全部||All
 输入关键词后回车检索；结果来自在线数据库。||Type a keyword and press Enter; results come from online databases.
 来源||Source
 编号||ID
@@ -13616,7 +14615,6 @@ IT 号||IT number
 正在检索：%s …||Searching: %s ...
 先选中一条结果。||Select a result first.
 正在下载 %s:%s …||Downloading %s:%s ...
-检索||Search
 下载并查看||Download and view
 结构引擎缺失（structurelib.py 没找到）。||The structure engine is missing (structurelib.py not found).
 形貌：需要同时给出 --structure <cif> 与 --bdf <bdf>。||Morphology: both --structure <cif> and --bdf <bdf> are required.
@@ -13645,6 +14643,7 @@ XRD 峰位比对 · %s||XRD peak matching · %s
 比对图已保存：%s||Comparison image saved: %s
 出比对图失败：%s||Rendering the comparison image failed: %s
 实测 XRD 比对（v2.7 新增）||Matching a measured pattern (new in v2.7)
+文件名||File name
   · 回答一个问题：手上这套 CIF 和这张实测谱对不对得上||  - answers one question: does this CIF agree with this measured pattern?
   · 在零点偏移（±1°）与晶格缩放（±0.5%）上搜索，给相关系数 r 与峰位命中率两个指标||  - searches zero shift and lattice scale, reporting both r and the peak match rate
   · 判读：r ≥ 0.80 且命中 ≥ 80% 判“可信匹配”，否则“部分匹配 / 不匹配”||  - verdict: r >= 0.80 and matched >= 80% -> consistent, otherwise partial / no match
@@ -13668,6 +14667,9 @@ XRD 峰位比对 · %s||XRD peak matching · %s
 图内||Inside
 隐藏||Hidden
 显示信息行||Show info line
+分辨率：||Resolution: 
+图例文字：||Legend text: 
+例如 O=氧；Si=硅（留空用默认）||e.g. O=oxygen; Si=silicon (blank for default)
 样式：||Style: 
 球棍||Ball and stick
 配位多面体||Polyhedra
@@ -13711,7 +14713,6 @@ XRD 峰位比对 · %s||XRD peak matching · %s
 平均偏差(cm-1)||Mean deviation (cm-1)
 谱角(度)||Spectral angle (deg)
 领先第二名(分)||Lead over runner-up (pts)
-文件名||File name
 数据点数||Data points
 识别峰数||Peaks detected
 F1 为峰位匹配 F1（容差 %.0f cm-1，命中<2 记 0）。||F1 is the peak-matching F1 (tolerance %.0f cm-1; fewer than 2 matches scores 0).
@@ -13734,7 +14735,6 @@ F1 为峰位匹配 F1（容差 %.0f cm-1，命中<2 记 0）。||F1 is the peak-
 本地参考谱库（%d 条）||Local reference library (%d)
 指定文件夹 / 文件：||Specified folder / file:
 选择参考谱文件夹||Choose the reference folder
-候选个数：||Candidates:
 开始批量处理||Run batch
 打开汇总表 CSV||Open summary CSV
 打开汇总报告 HTML||Open summary report (HTML)
@@ -13783,9 +14783,7 @@ HTML 汇总生成失败：%s||Generating the HTML summary failed: %s
 k = %.2f   区间 %.1f ~ %.1f cm-1   剩余最大强度 %.4g||k = %.2f   range %.1f ~ %.1f cm-1   residual max %.4g
 下载 %s %.1f MB||Downloading %s %.1f MB
 下载中 %.1f%s MB||Downloading %.1f%s MB
-下载失败 %s：%s||Download failed %s: %s
 下载失败，无法配对。||Download failed; cannot pair.
-下载失败：%s||Download failed: %s
 下载完成，正在建立索引（谱线较多时需一会儿）…||Download finished, building the index (may take a while for many spectra)...
 两条光谱没有重叠波数区间。||The two spectra share no overlapping wavenumber range.
 候选导出失败，无法配对。||Cannot export the candidate; pairing aborted.
@@ -13796,7 +14794,6 @@ k = %.2f   区间 %.1f ~ %.1f cm-1   剩余最大强度 %.4g||k = %.2f   range %
 完成：%s 共 %d 条，现在可以检索了。||Done: %s with %d entries; you can search now.
 对比图已保存：%s||Overlay saved: %s
 对比图生成失败：%s||Overlay failed: %s
-导入失败：%s||Import failed: %s
 导入成功：%s（索引 %d 条）。||Imported: %s (%d indexed).
 导出候选失败：%s||Exporting candidates failed: %s
 导出失败：%s||Export failed: %s
@@ -13884,7 +14881,6 @@ ERR 瀑布图 -> %s||ERR waterfall -> %s
 OK  %s  ->  %s  (%d 条曲线, %d 点)||OK  %s  ->  %s  (%d curves, %d points)
 OK  %s  ->  %s  (%d 通道, %d 点, %.3f ~ %.3f)||OK  %s  ->  %s  (%d channels, %d points, %.3f ~ %.3f)
 RRUFF 数据包（来源 www.rruff.net/zipped_data_files）：||RRUFF data packages (source www.rruff.net/zipped_data_files):
-下载失败：%s||Download failed: %s
 与本地数据库比对（库内 %d 条）：||Compared with the local database (%d spectra):
 与本地数据库没有可比较的重叠区间。||No comparable overlap with the local database.
 主成分散点：%s||PCA scatter: %s
@@ -13901,11 +14897,9 @@ RRUFF 数据包（来源 www.rruff.net/zipped_data_files）：||RRUFF data packa
 分组表：%s||Group table: %s
 可下载更大的数据包后重试（每个约 1~2 分钟）：||Download a larger package and retry (each takes about 1-2 minutes):
 命中 %d 条，已导出 %d 条（同类优先 Processed）到本地库：%s||%d hits, exported %d (Processed preferred) to the local library: %s
-大小||Size
 完成：%d 条，保存在 %s||Done: %d entries saved to %s
 完成：共 %d 个文件，成功 %d，跳过 %d，失败 %d||Done: %d file(s) total, %d succeeded, %d skipped, %d failed
 容量上限必须是数字（单位 MB，0 表示不限制）。||The size limit must be a number in MB (0 = unlimited).
-对比图生成失败：%s||Overlay failed: %s
 对比图：  %s||Overlay:  %s
 导入失败：%s → %s||Import failed: %s -> %s
 导入成功：%s → %s（索引 %d 条）||Imported: %s -> %s (%d indexed)
@@ -13914,9 +14908,7 @@ RRUFF 数据包（来源 www.rruff.net/zipped_data_files）：||RRUFF data packa
 导出说明书失败：%s||Exporting the guide failed: %s
 已下载的数据包里没有找到 "%s"。||"%s" was not found in the downloaded packages.
 已删除 %d 个数据包，释放 %.1f MB。||Removed %d package(s), freed %.1f MB.
-所选光谱没有共同的波数区间，无法聚类。||The selected spectra share no common wavenumber range; cannot cluster.
 批处理失败：%s||Batch failed: %s
-批处理目录：%s||Batch folder: %s
 报告已保存：%s||Report saved: %s
 报告已生成（%d 条光谱）：%s||Report generated (%d spectra): %s
 按%s检索 "%s"：命中 %d 种矿物||Search %s "%s": %d minerals found
@@ -13941,27 +14933,21 @@ RRUFF 数据包（来源 www.rruff.net/zipped_data_files）：||RRUFF data packa
 查看占用/清理：--cache-limit ；--cleanup 500||Usage / cleanup: --cache-limit ; --cleanup 500
 树状图：%s||Dendrogram: %s
 检索 "%s" -> %d 条||Search "%s" -> %d records
-检索失败：%s||Search failed: %s
 检索范围：%s；已建索引的数据包 %d 个：%s||Search scope: %s; %d indexed package(s): %s
 正在下载 %s（%s）…||Downloading %s (%s)...
 正在为 %s（%s）建立特征索引…||Building the feature index for %s (%s)...
 正在建立索引 …||Building the index ...
-正在检索…||Searching...
 汇总统计：%s||Summary stats: %s
 没有可清理的数据包。||No packages to clean up.
 没有找到任何光谱文件（支持 .jws / .csv / .spc / .jdx / .txt / .xlsx）||No spectrum files found (supported: .jws / .csv / .spc / .jdx / .txt / .xlsx)
 没有读到光谱：%s||No spectrum read: %s
 瀑布图至少需要 2 条光谱，已跳过。||The waterfall needs at least 2 spectra; skipped.
 热图：%s||Heat map: %s
-状态||Status
 生成报告失败：%s||Report generation failed: %s
-类型||Type
 索引完成：%d 条||Indexed: %d entries
 结　论：%s||Conclusion: %s
-聚类完成：%d 条光谱 → %d 个簇（自动分割阈值 %.3f）||Clustering done: %d spectra -> %d clusters (auto cut %.3f)
 聚类至少需要 2 条光谱（请给出文件或文件夹）。||Clustering needs at least 2 spectra (give files or a folder).
 说明||Description
-说明书已导出：%s||Guide exported: %s
 请先：--rruff-get <数据包key> 然后 --identify-index（为已下载包建索引）||First: --rruff-get <package key>, then --identify-index (to index downloaded packages)
 读取待比对文件失败：%s||Failed to read the file to compare: %s
 读取待配对文件失败：%s||Failed to read the file to pair: %s
@@ -14057,7 +15043,7 @@ SPC 缺少子文件头，文件可能被截断||Missing SPC subfile header; the 
 <h2>说明</h2><ul>||<h2>Notes</h2><ul>
 F1 为峰位匹配 F1（容差 %.0f cm-1，命中<2 记 0）；||F1 is the peak-position match F1 (tolerance %.0f cm-1; 0 if fewer than 2 hits);
 JASCO 光谱(*.jws)||JASCO spectra (*.jws)
-拉曼光谱工具 · 转换 / 分析 / 鉴定||Raman Spectrum Toolkit · Convert / Analyze / Identify
+晶体数据处理工具 · 转换 / 分析 / 鉴定||Crystal Data Toolkit · Convert / Analyze / Identify
 RRUFF 全量拉曼库 · 下载 / 按矿物检索||RRUFF full Raman library · download / search by mineral
 RRUFF 数据包已占用 %.0f MB，超过设定的上限 %.0f MB。\\n||RRUFF packages use %.0f MB, over the %.0f MB limit.\\n
 RRUFF 配对（%d 条）||RRUFF pairing (%d)
@@ -14111,8 +15097,8 @@ poor · 非定向||poor · unoriented
 光谱图 · %s||Spectrum · %s
 光谱条数||Spectra
 光谱转换||Spectrum conversion
-拉曼光谱工具 · 使用说明书||Raman Spectrum Toolkit · User Guide
-拉曼光谱工具 · Raman Spectrum Toolkit||Raman Spectrum Toolkit
+晶体数据处理工具 · 使用说明书||Crystal Data Toolkit · User Guide
+晶体数据处理工具 · Crystal Data Toolkit||Crystal Data Toolkit
 （JASCO .jws 光谱转换 · 拉曼峰分析 · 矿物鉴定）||(JASCO .jws conversion · Raman peak analysis · mineral identification)
 读入：.jws / .csv / .spc / .jdx / .txt / .xlsx||Reads: .jws / .csv / .spc / .jdx / .txt / .xlsx
 输出：Excel（含图表）/ PNG / CSV / 峰列表 / 峰拟合 / JCAMP-DX||Writes: Excel (with chart) / PNG / CSV / peak table / peak fit / JCAMP-DX
@@ -14121,12 +15107,9 @@ poor · 非定向||poor · unoriented
 数据库：ROD 在线检索 · RRUFF 拉曼 / 红外 / XRD / 化学成分数据包||Databases: ROD online search · RRUFF Raman / IR / XRD / chemistry packages
 矿物：内置特征峰归属库 + RRUFF 真实样品记录||Minerals: built-in characteristic-peak library + real RRUFF sample records
 版本：%s||Version: %s
-全部||All
-关于||About
 其他||Other
 分析：  未知光谱检索（全库鉴定）、峰拟合(高斯/洛伦兹/伪Voigt)、\\n||Analysis:  unknown-spectrum search (whole library), peak fitting (Gaussian/Lorentzian/pseudo-Voigt),\\n
 化学名称||Chemical name
-化学式||Formula
 化学式包含||Formula contains
 化学式：%s||Formula: %s
 化学成分（电子探针）||Chemistry (electron microprobe)
@@ -14147,7 +15130,6 @@ poor · 非定向||poor · unoriented
 可用“数据库 → RRUFF 数据源”下载后自动补全）||download it from "Database -> RRUFF data sources" to complete the index)
 可能的候选：%s（%s），置信度一般。||Possible candidate: %s (%s), moderate confidence.
 同一矿物只列最佳一条（库内同名谱数为该矿物在库中的条数）。\\n||Only the best entry per mineral is listed (the "library spectra" column counts that mineral in the library).\\n
-名称||Name
 名称 / 化学式||Name / formula
 命中||Hits
 命中 %d 种矿物。\\n%s||%d minerals found.\\n%s
@@ -14159,7 +15141,6 @@ poor · 非定向||poor · unoriented
 处理参数：||Processing parameters:
 多项式2阶||polynomial, order 2
 多项式（2阶）||polynomial (order 2)
-大小||Size
 如 Zircon / 锆石，留空 = 不归属||e.g. Zircon, blank = no assignment
 实测 ||Measured 
 实测/参考||Measured / reference
@@ -14183,7 +15164,6 @@ poor · 非定向||poor · unoriented
 （无数据）||(no data)
 图片缺失：%s||missing image: %s
 峰位(cm-1),强度,相对强度(%),半高宽FWHM,峰突出度,来源||position (cm-1),intensity,relative intensity (%),FWHM,prominence,source
-已下载||Downloaded
 已下载的数据包里没有 "%s"。\\n\\n可依次下载以下数据包并自动重试：\\n%s||"%s" is not in the downloaded packages.\\n\\nThe following packages can be downloaded in order and retried automatically:\\n%s
 已下载，未建索引||downloaded, not indexed
 已下载，索引 %d 条||downloaded, %d entries indexed
@@ -14208,9 +15188,7 @@ poor · 非定向||poor · unoriented
 归属文本参考内置矿物特征峰表（容差 8 cm-1），仅供参考。||Assignments refer to the built-in characteristic-peak table (tolerance 8 cm-1) for reference only.
 总强度||Total intensity
 总览||Overview
-成分||Chemistry
 成功 %d 个，跳过 %d 个。\\n汇总统计：%s||Succeeded %d, skipped %d.\\nSummary: %s
-成功 %d 个，跳过 %d 个，失败 %d 个。\\n详见日志。||Succeeded %d, skipped %d, failed %d.\\nSee the log for details.
 或把数据文件夹改到空间更大的分区。||Or move the data folder to a partition with more space.
 或激光波长/谱区与库中不同，或这不是拉曼谱。||or the laser wavelength / spectral range differs from the library, or this is not a Raman spectrum.
 或点“选择文件…”直接指定。||or click "Choose a file..." to pick one directly.
@@ -14220,20 +15198,16 @@ poor · 非定向||poor · unoriented
 手动配对（数据库 %d 条）||Manual pairing (database %d)
 批量||bulk
 报告为单个 HTML 文件，图片已内嵌；可用浏览器“打印 → 另存为 PDF”，||The report is a single HTML file with embedded images; in a browser use "Print -> Save as PDF",
-拉曼||Raman
 拉曼光谱配对对比报告||Raman pairing comparison report
 指定波数附近的峰强度||intensity of the peak near a given wavenumber
 按可信度给出候选矿物。||and lists candidate minerals by confidence.
 排名||Rank
-提示||Notice
 数据包||Packages
 数据库：ROD 在线检索、RRUFF 拉曼/红外/XRD/化学成分数据包、\\n||Database: ROD online search, RRUFF Raman/IR/XRD/chemistry packages,\\n
 数据文件夹||Data folder
 数据文件夹 · 位置 / 占用 / 清理||Data folder · location / usage / cleanup
-数据来源：ROD（Raman Open Database，RRUFF 拉曼数据）。||Source: ROD (Raman Open Database, RRUFF Raman data).
 数据点数||Points
 数据链接||Data link
-文件||File
 文件夹批处理||Batch a folder
 文本(*.txt)||Text (*.txt)
 方式||Mode
@@ -14265,7 +15239,6 @@ poor · 非定向||poor · unoriented
 本地数据库为空。\\n请先用“数据库 → 在线检索数据库…”下载参考谱线。||The local database is empty.\\nUse "Database -> Search online databases..." to download reference spectra.
 本地数据库还没有参考谱线。\\n是否现在在线检索并下载？||There are no reference spectra yet.\\nSearch and download them now?
 本地还没有 RRUFF 数据包。\\n||No RRUFF packages yet.\\n
-来源||Source
 样品描述||Sample description
 样品：%s   |   ||Sample: %s   |   
 横坐标最大值：||X max:
@@ -14283,7 +15256,6 @@ poor · 非定向||poor · unoriented
 滚动球||rolling ball
 瀑布图 / 叠加图偏移：||Waterfall / overlay offset:
 特征拉曼峰（cm-1）：||Characteristic Raman peaks (cm-1):
-状态||Status
 现在打开查看吗？\\n（浏览器里可“打印 → 另存为 PDF”）||Open it now?\\n(In a browser you can "Print -> Save as PDF")
 理想化学式||Ideal formula
 生成时间||Generated
@@ -14292,8 +15264,8 @@ poor · 非定向||poor · unoriented
 \\n\\n（正在查找 RRUFF 本地样品记录…）||\\n\\n(looking up the local RRUFF sample record ...)
 \\n\\n（本地数据包里暂无该矿物的样品记录；可用“数据库 → RRUFF 数据源”下载后自动补全）||\\n\\n(no sample record for this mineral in the local packages; download one from "Database -> RRUFF data sources" to complete it automatically)
 已生成自包含 HTML 报告（图片已内嵌）：\\n%s\\n\\n现在打开查看吗？\\n（浏览器里可“打印 → 另存为 PDF”）||Self-contained HTML report generated (images embedded):\\n%s\\n\\nOpen it now?\\n(in the browser you can use "Print -> Save as PDF")
-由 拉曼光谱工具 生成 · 共 %d 条光谱||Generated by Raman Spectrum Toolkit · %d spectra
-拉曼光谱工具||Raman Spectrum Toolkit
+由 晶体数据处理工具 生成 · 共 %d 条光谱||Generated by Crystal Data Toolkit · %d spectra
+晶体数据处理工具||Crystal Data Toolkit
 相关系数||Correlation
 相对强度(%)||Rel. intensity (%)
 矿物||Mineral
@@ -14312,7 +15284,6 @@ poor · 非定向||poor · unoriented
 第三步：导出到本地库，即可绘图 / 配对比较。||Step 3: export to the local library to plot / pair-compare.
 簇%d（%d 条）||cluster %d (%d)
 簇：||Clusters:
-类型||Type
 精算||re-scored
 索引||indexed
 索引 %d 条||%d indexed
@@ -14322,7 +15293,6 @@ poor · 非定向||poor · unoriented
 线性||linear
 线性（端点连线）||linear (endpoints joined)
 综合分||Score
-编号||ID
 聚类分析||Cluster analysis
 聚类距离（1 − 相关系数）||cluster distance (1 - correlation)
 能力参考 RRUFF 项目所列工具（RamanCrystalHunter、RamanLab 等）||Feature set inspired by RRUFF-listed tools (RamanCrystalHunter, RamanLab, ...)
@@ -14362,7 +15332,6 @@ poor · 非定向||poor · unoriented
 高：||Height:
 （含 %d 个子谱，取第 1 个）||(%d sub-spectra; using the first)
 （尚未选择）||(nothing selected)
-（已超限，建议清理）||(over limit; cleanup recommended)
 （无）||(none)
 （未命名样品）||(unnamed sample)
 （说明书版本：%s）||(guide version: %s)
@@ -14384,7 +15353,7 @@ RRUFF数据包||RRUFF packages
 正交晶系||orthorhombic
 立方晶系||cubic
 下载并建索引：--rruff-get 数据包key||Download and index: --rruff-get package-key
-使用说明书 · 拉曼光谱工具||User Guide · Raman Spectrum Toolkit
+使用说明书 · 晶体数据处理工具||User Guide · Crystal Data Toolkit
 
 # ===== 矿物特征峰归属文本 =====
 晶格振动||lattice vibration
@@ -14442,7 +15411,7 @@ Eu 晶格||Eu lattice
 T2g（特征）||T2g (characteristic)
 A1g（最强）||A1g (strongest)
 用法：||Usage:
-    双击“启动拉曼光谱工具.bat”或直接运行（不带参数）= 打开图形界面||    Double-click "启动拉曼光谱工具.bat" or run with no arguments = open the GUI
+    双击“启动晶体数据处理工具.bat”或直接运行（不带参数）= 打开图形界面||    Double-click "启动晶体数据处理工具.bat" or run with no arguments = open the GUI
     jws2csv.py 文件/文件夹 [--xlsx --png --csv --peaks]    批量转换||    jws2csv.py FILE/FOLDER [--xlsx --png --csv --peaks]    batch convert
     jws2csv.py --identify 文件           未知光谱全库鉴定||    jws2csv.py --identify FILE        identify an unknown spectrum
     jws2csv.py --pair 文件               与本地库自动配对||    jws2csv.py --pair FILE            auto-pair against the local library
@@ -14453,12 +15422,107 @@ A1g（最强）||A1g (strongest)
     jws2csv.py --manual [路径]           打印 / 导出说明书||    jws2csv.py --manual [PATH]        print / export the guide
     jws2csv.py --lang en|zh              切换界面语言||    jws2csv.py --lang en|zh           switch the UI language
     更多参数见说明书第 16 章（命令行速查）||    See chapter 16 of the guide for all options
+已选 %d / 共 %d 个||%d of %d selected
+共 %d 个文件||%d file(s)
+还没有添加文件||No files yet
+分析报告||Report
+设置…||Settings...
+图表设置 ▾||Chart settings ▾
+图表设置 ▴||Chart settings ▴
+适应窗口||Fit to window
+滚轮缩放 · Shift+滚轮纵轴 · 中键拖动平移 · Ctrl+0 复位||Wheel to zoom · Shift+wheel for Y · middle-drag to pan · Ctrl+0 to reset
+刻度 %s||Ticks %s
+网格||Grid
+标注峰位||Peak marks
+纵轴数值||Y ticks
+峰位数值||Peak values
+图例：右侧||Legend: right
+图例：上方||Legend: top
+图例：下方||Legend: bottom
+图例：图内||Legend: inside
+图例：隐藏||Legend: hidden
+筛选：||Filter: 
+清空||Clear
+预览||Preview
+在资源管理器中显示||Show in Explorer
+复制路径||Copy path
+从列表移除||Remove from list
+最近打开||Recent files
+（还没有打开过文件）||(no files opened yet)
+清除记录||Clear list
+文件不存在：%s||File not found: %s
+拖入 %d 项，新增 %d 个文件。||Dropped %d item(s); %d new file(s) added.
+运行日志 ▾||Run log ▾
+运行日志 ▸||Run log ▸
+衍射模拟与比对||Diffraction simulation and matching
+文件||Files
+检索||Search
+结构||Structure
+分析||Analysis
+在线检索谱库（ROD / RRUFF）…||Online spectrum search (ROD / RRUFF)...
+按矿物名或编号在线找参考谱，可批量下载||Find reference spectra by mineral or ID; batch download
+未知谱全库鉴定…||Identify an unknown spectrum...
+拿实测峰位在整个参考库里比对，给候选矿物||Match peak positions against the whole library
+结构库在线检索（COD / AMCSD / RRUFF）…||Online structure search (COD / AMCSD / RRUFF)...
+按矿物名或化学式找 CIF，下载后直接看三维||Find a CIF by mineral or formula and view it in 3D
+RRUFF 数据源（拉曼 / 红外 / XRD / 成分）…||RRUFF data sources (Raman / IR / XRD / chemistry)...
+管理本地 RRUFF 数据包，离线检索||Manage local RRUFF packages and search offline
+晶体结构视图（CIF）…||Crystal structure view (CIF)...
+旋转缩放、量键长、导出三视图||Rotate, zoom, measure bonds, export three views
+衍射模拟与比对（XRD）…||Diffraction simulation and matching (XRD)...
+由结构算模拟谱，或与实测谱做峰位比对||Simulate a pattern from the structure or match a measured one
+重建结构库索引||Rebuild structure index
+导入过旧版？按磁盘上的 CIF 重新登记矿物名||Imported with an older build? Re-register mineral names from disk
+峰拟合（选中文件）||Peak fitting (selected)
+高斯 / 洛伦兹 / 伪 Voigt，含 R²||Gaussian / Lorentzian / pseudo-Voigt with R²
+配对比较（手动 / 自动）…||Pairing (manual / auto)...
+实测谱 ↔ 标准谱，峰位匹配 F1||Measured vs reference, peak-match F1
+聚类分析 + 主成分…||Clustering + PCA...
+看一组谱分成几类||See how a group of spectra clusters
+二维成像热图…||2D mapping...
+按点位画强度/峰位分布||Map intensity or peak position over the grid
+多数据图叠加…||Overlay spectra...
+多条谱叠在一起比||Compare several spectra on one chart
+瀑布图||Waterfall
+纵向错开看有哪些峰||Offset vertically to see which peaks exist
+批处理文件夹…||Batch a folder...
+整目录预处理 + 峰表 + 出图 + 汇总||Preprocess, peak tables, charts and a summary for a whole folder
+导出分析报告…||Export report...
+自包含 HTML，可打印||Self-contained HTML, printable
+结构库索引已重建：%d 个文件。||Structure index rebuilt: %d file(s).
+重建索引失败：%s||Rebuilding the index failed: %s
+缺少 structure_import.py。||structure_import.py is missing.
+晶体数据处理工具 · 光谱 / 衍射 / 结构||Crystal Data Toolkit · spectra / diffraction / structures
+晶体数据处理工具 · Crystal Data Toolkit||Crystal Data Toolkit
+衍射比对…||Diffraction…
+在线检索…||Online search...
+衍射模拟与比对（XRD）…||Diffraction simulation and matching (XRD)...
+选结构文件；要比对再选实测谱（两列文本/CSV）。||Pick a structure file; add a measured pattern (two columns) to compare.
+结构文件（CIF）：||Structure file (CIF):
+实测谱（可选）：||Measured pattern (optional):
+浏览…||Browse...
+结构文件||Structure file
+实测谱||Measured pattern
+先选一个结构文件。||Choose a structure file first.
+模拟失败：%s||Simulation failed: %s
+保存模拟衍射图||Save simulated pattern
+出图失败：%s||Rendering failed: %s
+模拟衍射：%s（%d 条反射）→ %s\n||Simulated: %s (%d reflections) -> %s\n
+模拟完成：最强峰 2θ = %.2f°||Done: strongest peak 2theta = %.2f deg
+比对需要同时选结构文件与实测谱。||Matching needs both a structure file and a measured pattern.
+比对失败：%s||Matching failed: %s
+r=%.3f · 命中 %d/%d · 零点 %.2f° · 判定：%s||r=%.3f, matched %d/%d, zero shift %.2f deg, verdict: %s
+保存比对图||Save comparison image
+比对图：%s\n||Comparison image: %s\n
+出比对图失败：%s\n||Rendering the comparison image failed: %s\n
+模拟衍射并出图||Simulate and save
+与实测比对||Match against measured
 """
 
 
 _MANUAL_SECTIONS = [
-    ("1. 五分钟上手", """【第 1 步】双击 RamanSpectrumToolkit.exe 打开界面（也可双击
-          “启动拉曼光谱工具.bat”，它会自动找 Python）。
+    ("1. 五分钟上手", """【第 1 步】双击 CrystalDataToolkit.exe 打开界面（也可双击
+          “启动晶体数据处理工具.bat”，它会自动找 Python）。
 
 【第 2 步】点左侧【添加文件】选 .jws 文件；文件多就点【添加文件夹】
           一次性递归添加。选中文件后，右侧立即显示光谱图。
@@ -14481,24 +15545,51 @@ _MANUAL_SECTIONS = [
 【常见疑问】为什么 CSV 打开没有图？
           CSV 只能存数字。要图请勾选“Excel（含图表）”或“PNG 图片”。"""),
 
-    ("2. 界面总览", """窗口分左右两半：左边操作、右边看图。
+    ("2. 界面总览", """窗口分三块：顶部工具栏、左边操作、右边看图。
 
-左侧（自上而下）
-  ① 选择文件       文件列表框 + 添加文件 / 添加文件夹 / 移除选中 / 清空列表
-  ② 输出位置       是否与源文件同目录、输出文件夹、输出内容勾选项
-  ③ 表头与列名     是否写表头、是否自动识别列名、横纵坐标列名
-  ④ 运行日志       每一步的结果都在这里
+顶部工具栏（v2.8 新增，最常用的动作用一次点击）
+  添加文件(Ctrl+O)  添加文件夹(Ctrl+Shift+O) │ 开始转换(F5) │ 保存为 PNG(Ctrl+S)
+  分析报告  结构视图…(Ctrl+Shift+C)  在线检索…  衍射比对…(Ctrl+Shift+X)  设置…
+  右侧显示“已选 N / 共 M 个”。鼠标停在按钮上会提示快捷键。
+
+左侧工作台（四个选项卡，常用入口都在一级）
+  文件   就是下面 ①–④ 这一套：文件表、输出位置、表头、日志
+  检索   在线检索谱库（ROD / RRUFF）、未知谱全库鉴定、结构库在线检索、
+         RRUFF 数据源——每个一行大按钮
+  结构   晶体结构视图、衍射模拟与比对、重建结构库索引
+  分析   峰拟合、配对比较、聚类+主成分、二维成像、叠加、瀑布图、批处理、报告
+
+  “文件”选项卡内（自上而下）
+  ① 选择文件   文件表（文件名 / 类型 / 大小 / 状态）+ 添加文件 / 添加文件夹 /
+               移除选中 / 清空列表
+               · 上方“筛选”框按文件名过滤（只影响显示，不动已加入的文件）
+               · 右键菜单：预览 / 在资源管理器中显示 / 复制路径 / 从列表移除
+               · 可以直接把文件或文件夹拖进窗口
+               · 菜单【文件 → 最近打开】记最近 10 个文件
+  ② 输出位置   是否与源文件同目录、输出文件夹、输出内容勾选项
+  ③ 表头与列名 是否写表头、是否自动识别列名、横纵坐标列名
+  ④ 运行日志   点标题可收起/展开，给上方腾出空间
   开始转换 / 进度条 / 打开输出目录
 
 右侧（光谱预览）
-  预览选中文件  打开 CSV 看图  CSV→图片  保存为 PNG  清空视图
-  图表设置：横坐标刻度间隔、起始刻度、显示纵坐标数值、网格线、
-            标题、标注峰位、显示峰位数值、最小峰间距(cm-1)、高级设置…
-  撤销手动峰 / 清空手动峰 / 恢复自动峰
-  下方大图 = 画布，左键点图补标峰、右键删掉最近的峰（自动 / 手动都可）
+  预览选中文件  打开 CSV 看图  CSV→图片  保存为 PNG  清空视图  结构视图…
+  ▾ 图表设置（默认收起，点一下展开）：横坐标刻度间隔、起始刻度、
+             显示纵坐标数值、网格线、标题、标注峰位、显示峰位数值、
+             最小峰间距(cm-1)、高级设置…、撤销手动峰 / 清空手动峰 / 恢复自动峰
+  下方大图 = 画布
+     · 左键点图 = 补标峰；右键 = 删掉最近的峰（自动 / 手动都可）
+     · 滚轮 = 横向缩放（以光标为中心）；Shift+滚轮 = 纵向缩放
+     · 中键拖动 = 平移；Ctrl+0 或【适应窗口】= 复位
+     · 鼠标悬停显示十字线与 x / y 读数
+
+结构窗口的导出设置（右下角）
+  标题 / 图例位置（五档）/ 样式（球棍·多面体·空间填充·线框）/ 显示信息行
+  分辨率：1600×1200、2400×1800、3200×2400、4800×3600
+  图例文字：填“O=氧；Si=硅”即可替换图例标注（留空用默认）
 
 顶部菜单
-  文件     添加文件 / 添加文件夹 / 批处理文件夹… / 导出分析报告… / 退出
+  文件     添加文件 / 添加文件夹 / 最近打开 / 批处理文件夹… / 导出分析报告… /
+           晶体结构视图 / 结构库在线检索 / 衍射模拟与比对 / 退出
   分析工具 未知光谱检索（全库鉴定）、配对比较、峰拟合、峰位检索、
            相似度矩阵、聚类分析、二维成像、平均、相减、交互式相减、
            谱段替换、瀑布图、多数据图叠加、光谱比对
@@ -14548,8 +15639,8 @@ _MANUAL_SECTIONS = [
 
     ("5. 数据文件夹与容量管理", """所有工具自己下载/生成的数据，只写在一个地方：
 
-  拉曼光谱工具（Raman Spectrum Toolkit）/
-  ├─ RamanSpectrumToolkit.exe
+  晶体数据处理工具（Crystal Data Toolkit）/
+  ├─ CrystalDataToolkit.exe
   ├─ 使用说明.txt / User_Guide.txt   ← 中英两份说明书
   ├─ assets/icon.png                 ← 应用图标
   ├─ 工具数据/
@@ -15015,7 +16106,7 @@ _MANUAL_SECTIONS = [
 改完点【应用】只看效果（不关窗），点【确定】保存并关窗。"""),
 
     ("16. 命令行速查", """图形界面够用，但批量/自动化时命令行更快。
-（把 RamanSpectrumToolkit.exe 换成 python jws2csv.py 效果一样）
+（把 CrystalDataToolkit.exe 换成 python jws2csv.py 效果一样）
 
 基本转换
   --all 文件.jws                导出 CSV+Excel+PNG+峰列表+峰拟合
@@ -15300,7 +16391,7 @@ Q13 能把界面换成英文吗？
 ]
 
 
-_MANUAL_HEAD_EN = """Raman Spectrum Toolkit  User Guide
+_MANUAL_HEAD_EN = """Crystal Data Toolkit  User Guide
 (JASCO .jws conversion - Raman peak analysis - mineral identification)
 """ + _MANUAL_MARKER_EN + """
 ============================================================
@@ -15312,7 +16403,7 @@ In one sentence:
   mineral is unknown), and writes batch conversions and analysis reports.
 
 How to start (the 30-second version)
-  1. Launch the tool: RamanSpectrumToolkit.exe  (or run jws2csv.py with no arguments)
+  1. Launch the tool: CrystalDataToolkit.exe  (or run jws2csv.py with no arguments)
   2. Click [Add files] and choose your .jws file(s), or run the batch entry
   3. Look at the chart on the right; peaks are labelled automatically
   4. Click [Start conversion] and choose Excel / PNG / CSV as needed
@@ -15334,7 +16425,7 @@ Language
 
 
 _MANUAL_SECTIONS_EN = [
-    ("1. Five-minute start", """[Step 1] Launch RamanSpectrumToolkit.exe (or run jws2csv.py) to open the window.
+    ("1. Five-minute start", """[Step 1] Launch CrystalDataToolkit.exe (or run jws2csv.py) to open the window.
 [Step 2] Click [Add files] and choose the .jws you exported from the
   spectrometer; add a whole folder with [Add folder] if you like
   (searched recursively for .jws / .csv / .spc / .jdx / .txt / .xlsx).
@@ -15365,36 +16456,64 @@ Peaks were detected that should not be there
   anything. [Restore auto peaks] (also under [Settings]) brings them all back,
   and the list is per file, so nothing is unrecoverable."""),
 
-    ("2. Interface overview", """The window is split in two: operations on the left, charts on the right.
+    ("2. Interface overview", """The window has three parts: a toolbar on top, operations on the left, charts on
+the right.
 
-Left side
-  [1. Choose files]   add files / add a folder / remove / clear, with the hint
-                     that .jws becomes data+chart and .csv becomes a chart
-  File list          multi-select works (Ctrl / Shift); the preview follows
-  [2. Output location] save next to the source file (recommended) or a folder
-  [3. Header and column names]  write a header row, custom or auto-detected
-                     column names, "skip existing CSV" to avoid overwriting
-  [4. Run log]       progress and per-file results
+Top toolbar (new in v2.8: the most common actions are one click away)
+  Open files (Ctrl+O)  Open folder (Ctrl+Shift+O) | Start conversion (F5) |
+  Save PNG (Ctrl+S) | Report | Structure view... (Ctrl+Shift+C) |
+  Online search... | Diffraction... (Ctrl+Shift+X) | Settings...
+  The right side shows "N of M selected"; hovering a button reveals its shortcut.
 
-Right side
-  [Chart settings]   X tick interval (integer, 200 by default), start tick,
-                     hide Y values, grid lines, title, figure size, show peak
-                     values, undo / clear manual peaks, restore auto peaks
-  Spectrum preview   up to 8 curves overlaid, [Clear view]
-  [Save preview as PNG]  saves the current view
+Left workbench (four tabs; frequent entries are one click away)
+  Files     everything below: file tree, output, header, log
+  Search    online spectrum search (ROD / RRUFF), identify an unknown spectrum,
+            online structure search, RRUFF data sources
+  Structure crystal structure view, diffraction simulation and matching,
+            rebuild the structure index
+  Analysis  peak fitting, pairing, clustering + PCA, 2D mapping, overlay,
+            waterfall, batch, report
 
-Menu bar
-  File      batch a folder..., export analysis report..., exit
-  Analysis  unknown-spectrum search (whole-library identification), peak
-            fitting, compare, peak-position search, similarity matrix,
-            clustering, 2D imaging, average, subtract, range replacement,
-            waterfall, multi-dataset overlay, spectrum comparison
-  Settings  advanced settings..., mineral info and Raman peak assignment...,
-            data folder..., clear manual peak annotations, restore deleted
-            automatic peaks, language
-  Database  search online databases (ROD / RRUFF)..., RRUFF data sources...,
-            open data folders
-  Help      guide (full manual)..., export the guide as TXT..., about"""),
+Inside the Files tab (top to bottom)
+  (1) Files     tree with file name / type / size / status, plus add file /
+                add folder / remove / clear
+                - the Filter box narrows the visible rows only; the file list itself
+                  is untouched
+                - right-click: preview / show in Explorer / copy path / remove
+                - files and folders can be dragged onto the window
+                - [File -> Recent files] remembers the last 10 files
+  (2) Output    save next to the source, output folder, what to write
+  (3) Header    write a header row, auto-detect column names, X/Y column names
+  (4) Log       click the title to collapse it and give the list more room
+  Start conversion / progress bar / open output folder
+
+Right side (spectrum preview)
+  Preview selection  Open CSV  CSV to image  Save PNG  Clear  Structure view...
+  Chart settings (collapsed by default; click to expand): tick step, start tick,
+      show Y values, grid, title, annotate peaks, show peak values,
+      minimum peak distance, advanced settings, undo/clear/restore peaks
+  The big canvas below:
+     - left click = add a manual peak; right click = delete the nearest peak
+     - wheel = zoom X around the cursor; Shift+wheel = zoom Y
+     - middle drag = pan; Ctrl+0 or [Fit to window] = reset
+     - hovering shows a crosshair with x / y readout
+
+Structure window export settings (bottom right)
+  Title / legend position (five choices) / style (ball, polyhedra, space-filling,
+  wireframe) / info line
+  Resolution: 1600x1200, 2400x1800, 3200x2400, 4800x3600
+  Legend text: type "O=oxygen; Si=silicon" to replace the legend labels
+
+Menus
+  File       add file / add folder / recent files / batch folder / export report /
+             crystal structure view / online structure search / diffraction / exit
+  Analysis   unknown-spectrum identification, pairing, peak fitting, peak search,
+             similarity matrix, clustering, 2D mapping, average, subtract,
+             interactive subtract, range replacement, waterfall, overlay, compare
+  Settings   advanced settings / mineral & peak library / data folder /
+             clear manual peaks / restore deleted auto peaks
+  Database   online search, RRUFF sources, library comparison, open data folder
+  Help       user guide / about"""),
 
     ("3. Supported formats", """Read
   .jws    JASCO spectra (OLE2 compound document; DataInfo + Y-Data streams,
@@ -15443,7 +16562,7 @@ manually before publication."""),
 
     ("5. Data folder and size management", """Every file the tool downloads or produces lives in ONE place:
 
-  <tool folder>/RamanSpectrumToolkit.exe
+  <tool folder>/CrystalDataToolkit.exe
               User_Guide.txt / 使用说明.txt   (this guide, in EN / ZH)
               assets/icon.png                 (app icon)
               <tool folder>/工具数据/
@@ -15454,7 +16573,7 @@ manually before publication."""),
 
 If the tool folder is not writable (for example C:\\Program Files, or a
 read-only USB stick) the tool automatically uses
-  %LOCALAPPDATA%\\拉曼光谱工具\\工具数据
+  %LOCALAPPDATA%\\晶体数据处理工具\\工具数据
 so it never fails and never writes anywhere else.
 
 Managing it
@@ -16027,7 +17146,7 @@ My peaks are wider after irradiation
     ("18. Frequently asked questions", """Q1 Will data be written to another disk?
   No. Downloads (reference spectra and RRUFF packages), analysis results and
   reports all go to 工具数据 inside the tool folder (or to
-  %LOCALAPPDATA%\\拉曼光谱工具\\工具数据 when the tool folder is read-only). The
+  %LOCALAPPDATA%\\晶体数据处理工具\\工具数据 when the tool folder is read-only). The
   only exception is the conversion output, which by default goes next to your
   source file because that is usually what you want; change [2. Output location]
   if you prefer somewhere else.
@@ -16282,8 +17401,8 @@ def ensure_manual_file(force=False):
             if _MANUAL_MARKER in head or _MANUAL_MARKER_EN in head:
                 continue
             if head and ("光谱转换" not in head and "使用说明" not in head
-                         and "拉曼光谱工具" not in head
-                         and "Raman Spectrum Toolkit" not in head):
+                         and "晶体数据处理工具" not in head
+                         and "Crystal Data Toolkit" not in head):
                 continue
         try:
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
