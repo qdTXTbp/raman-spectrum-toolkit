@@ -8,6 +8,7 @@
 import os
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -129,9 +130,16 @@ def fake_mainloop(self):
     app.listbox.selection_set(0)
     app.preview_selected()
     app.update()
-    if app._last_draw:
+    # 批跑时窗口可能还没完成布局（画布宽 <60 时 _paint 会直接返回），
+    # 这里等视图映射真正建立再断言，否则测的是时序而不是功能。
+    for _ in range(60):
+        app.update()
+        if app._view:
+            break
+        time.sleep(0.02)
+    if app._last_draw and not app._view:
         app._paint(*app._last_draw)
-    app.update()
+        app.update()
     v = app._view
     check("有视图映射", bool(v))
     if v:

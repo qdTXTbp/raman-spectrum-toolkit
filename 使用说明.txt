@@ -1,6 +1,6 @@
 ﻿晶体数据处理工具 · Crystal Data Toolkit  使用说明书
 （JASCO .jws 光谱转换 · 拉曼峰分析 · 矿物鉴定）
-（说明书版本：2.8）
+（说明书版本：2.9）
 ============================================================
 
 一句话介绍：
@@ -718,7 +718,7 @@
 
 预处理与归属
   --despike --despike-thresh 10 --despike-window 5
-  --baseline iterpoly|rolling_ball|rolling|poly2|linear
+  --baseline iterpoly|rolling_ball|rolling|poly2|linear|asls
   --baseline-degree 5 --baseline-iters 20 --baseline-window 60
   --smooth 9 --normalize max --calib 520.6,520.7 --mineral Zircon
 
@@ -742,6 +742,12 @@
   --rruff-export 矿物名  --rruff-fetch 矿物名  --import-pkg 路径.zip
   --mineral-search 名称  --by-element "Zr Si"  --by-formula SiO2
   --mineral-info 名称  --rruff-info 名称
+
+谱处理与定量（v2.9 新增）
+  --fit-peaks 谱.csv [--fit-range 600,700] [--fit-max 6] [--fit-share-width]
+        多峰拟合：打印中心/峰高/半高宽/面积（各带 ±1σ），并保存 *_分峰.csv
+  --calcurve 标定.csv [--quant-y 16.5]
+        标定曲线（浓度, 响应 两列）：给出斜率/截距/R²/LOD/LOQ，并反推未知样的浓度
 
 晶体结构与衍射（v2.6 新增）
   --structure 结构.cif [--structure-png 图.png]      出三维结构图

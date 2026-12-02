@@ -1,6 +1,6 @@
 ﻿Crystal Data Toolkit  User Guide
 (JASCO .jws conversion - Raman peak analysis - mineral identification)
-(guide version: 2.8)
+(guide version: 2.9)
 ============================================================
 
 In one sentence:
@@ -1016,6 +1016,16 @@ Geometry
     boundary point the wrong way and the volume comes out up to 2x wrong
     (quartz once gave 2.63 / 2.63 / 3.78 A3; it is 2.135 A3 for all three,
     Baur 0.28%).
+
+Spectrum processing and quantification (new in v2.9)
+  --fit-peaks SPECTRUM.csv [--fit-range 600,700] [--fit-max 6] [--fit-share-width]
+        multi-peak fit: prints centre / height / FWHM / area each with a +/-1 sigma
+        error, and saves *_fit.csv. Fitting runs 12 perturbed restarts because
+        overlapped peaks with a free eta have several local minima.
+  --calcurve CALIBRATION.csv [--quant-y 16.5]
+        calibration curve (two columns: concentration, response). Reports slope,
+        intercept, R2, LOD and LOQ, then inverts an unknown response to a
+        concentration with its uncertainty (inverse regression).
 
 Matching a measured pattern (new in v2.7)
   --structure FILE.cif --xrd-measured PATTERN.csv [--xrd-tol 0.3] [--xrd-png OUT.png]

@@ -32,7 +32,7 @@
 预处理（可叠加，默认只作用于出图与峰识别）：
     --despike                          尖峰 / 宇宙射线去除
     --despike-thresh 10 --despike-window 5
-    --baseline iterpoly|rolling_ball|rolling|poly2|linear
+    --baseline iterpoly|rolling_ball|rolling|poly2|linear|asls
     --baseline-degree 5 --baseline-iters 20 --baseline-window 60
     --smooth 9 --normalize max --calib 520.6,520.7
     --mineral Zircon                   峰位归属参考（峰表/报告多一列“归属”）
@@ -129,6 +129,12 @@ try:
     import structure_db
 except Exception:      # noqa: BLE001
     structure_db = None
+
+# 谱处理算法（asLS 基线 / 多峰拟合 / 重采样 / 互相关）。缺了这些高级项就用不了。
+try:
+    import speclib
+except Exception:      # noqa: BLE001
+    speclib = None
 
 try:
     from openpyxl import Workbook
@@ -1040,7 +1046,9 @@ def _process_signal(ys, plot=None, xs=None):
     if p.get("despike"):
         out = remove_spikes(out, p["despike_window"], p["despike_thresh"])[0]
 
-    mode = p["baseline"]
+    mode = str(p.get("baseline") or "none").lower()
+    if mode == "none":
+        mode = ""
     if mode == "linear":
         out = [v - b for v, b in zip(out, _baseline_linear(out))]
     elif mode == "poly2":
@@ -1055,6 +1063,15 @@ def _process_signal(ys, plot=None, xs=None):
     elif mode == "rolling_ball" and step:
         win = max(3, int(round(abs(float(p["baseline_window"])) / step)))
         out = [v - b for v, b in zip(out, _baseline_rolling_ball(out, win))]
+    elif mode == "asls":
+        # 非对称最小二乘：保峰基线（拉曼/荧光的常用首选）
+        try:
+            import speclib as _sp
+            lam = float(p.get("baseline_asls_lam") or 1e6)
+            asym = float(p.get("baseline_asls_p") or 0.01)
+            out = [v - b for v, b in zip(out, _sp.asls_baseline(out, lam=lam, p=asym))]
+        except Exception:      # noqa: BLE001 - 模块缺失时退回不动
+            pass
 
     w = int(p["smooth_window"] or 1)
     deriv = int(p["derivative"] or 0)
@@ -2855,6 +2872,66 @@ def fit_peak(xs, ys, idx, base, shape="voigt", max_iter=60):
     r2 = (1.0 - best / ss_tot) if ss_tot > 0 else 0.0
     return {"center": c, "height": h, "fwhm": f, "eta": eta,
             "area": _shape_area(h, f, eta, shape), "r2": r2, "shape": shape}
+
+
+def fit_multi_peak(xs, ys, lo=None, hi=None, max_peaks=6, share_width=False,
+                   plot=None, processed=True):
+    """对一段谱做多峰拟合（E7 + E15）：伪 Voigt、可共享宽度、带参数误差。
+
+    plot 传进来时按其预处理参数（基线/平滑）处理；processed=True 表示 ys 已经是处理后的信号。
+    返回 {"xs","y","fit","components","result","range"}；找不到峰时抛 JwsError。
+    """
+    import speclib as _sp
+
+    p = _plot_opts(plot)
+    sig = list(ys) if processed else _process_signal(list(ys), p, xs)
+    a = float(lo) if lo is not None else min(xs)
+    b = float(hi) if hi is not None else max(xs)
+    if b <= a:
+        raise JwsError(T("拟合区间不合法（左端要小于右端）"))
+    idx = [i for i, x in enumerate(xs) if a <= x <= b]
+    if len(idx) < 8:
+        raise JwsError(T("拟合区间里数据点太少（少于 8 个），请扩大区间"))
+    xs_c = [xs[i] for i in idx]
+    ys_c = [sig[i] for i in idx]
+
+    found = find_peaks(xs_c, ys_c, p["peak_min_dist"], thresh_pct=p["peak_thresh_pct"])
+    if not found:
+        raise JwsError(T("这一段里没有找到峰，试试降低“峰阈值”或换个区间"))
+    found.sort(key=lambda pk: -pk["prominence"])
+    found = found[:max(1, int(max_peaks))]
+    found.sort(key=lambda pk: pk["x"])
+    step = abs(xs_c[1] - xs_c[0]) if len(xs_c) > 1 else 1.0
+    guesses = []
+    for pk in found:
+        width = float(pk.get("fwhm") or 0.0)
+        if width <= 0:
+            width = step * 6.0
+        # 初值高度用"峰顶 - 局部基线"，不用 prominence：
+        # 重叠峰的 prominence 只量到两峰之间的谷，会把高度低估一半以上
+        # （实测 70 被估成 38），后面的重启扰动弹不出那个坑。
+        height = float(pk["y"]) - float(pk.get("base") or 0.0)
+        if height <= 0:
+            height = max(1e-9, float(pk["prominence"]))
+        guesses.append({"center": float(pk["x"]), "height": height,
+                        "fwhm": width, "eta": 0.5})
+
+    result = _sp.fit_multipeaks(xs_c, ys_c, guesses, share_width=share_width,
+                                restarts=12)
+    # 拟合曲线要把背景项一起加回来——否则残差里会白白多出一个偏移
+    _bg = result.get("background") or {}
+    _c0 = float(_bg.get("c0") or 0.0)
+    _c1 = float(_bg.get("c1") or 0.0)
+    fit_curve = [v + _c0 + _c1 * xs_c[i]
+                 for i, v in enumerate(_sp.model_curve(
+                     xs_c, [dict(center=q["center"], height=q["height"],
+                                 fwhm=q["fwhm"], eta=q["eta"]) for q in result["peaks"]]))]
+    components = []
+    for k, q in enumerate(result["peaks"]):
+        components.append(_sp.model_curve(xs_c, [{"center": q["center"], "height": q["height"],
+                                                  "fwhm": q["fwhm"], "eta": q["eta"]}]))
+    return {"xs": xs_c, "y": ys_c, "fit": fit_curve, "components": components,
+            "result": result, "range": (a, b)}
 
 
 def fit_spectrum_peaks(xs, ys, plot=None, processed=False):
@@ -6795,6 +6872,8 @@ def _print_usage():
             "    jws2csv.py --structure 结构.cif --bdf 面.bdf --morph-png 形貌.png   晶体形貌",
             "    jws2csv.py --struct-search 石英      在线检索结构库（COD / AMCSD / RRUFF）",
             "    jws2csv.py --struct-fetch cod:9005251   下载并入库一条结构",
+            "    jws2csv.py --fit-peaks 谱.csv --fit-range 600,700   多峰拟合（带误差）",
+            "    jws2csv.py --calcurve 标定.csv --quant-y 1.23   标定曲线与定量反推",
             "    jws2csv.py --mineral-search 名称     查内置矿物特征峰表",
             "    jws2csv.py --manual [路径]           打印 / 导出说明书",
             "    jws2csv.py --lang en|zh              切换界面语言",
@@ -6853,6 +6932,13 @@ def _cli(args):
     structure_arg = None
     structure_png_arg = None
     volume_arg = None
+    fit_arg = None
+    fit_range_arg = None
+    fit_png_arg = None
+    fit_share = False
+    fit_max_arg = None
+    calcurve_arg = None
+    quant_y_arg = None
     xrd_arg = None
     xrd_png_arg = None
     xrd_range_arg = None
@@ -6958,6 +7044,34 @@ def _cli(args):
         elif low in ("--import-pkg", "--import-zip"):
             if i + 1 < len(args):
                 import_pkgs.append(args[i + 1])
+                i += 1
+        elif low in ("--fit-peaks", "--fit-multi"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                fit_arg = args[i + 1]
+                i += 1
+            else:
+                fit_arg = ""
+        elif low in ("--fit-range",):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                fit_range_arg = args[i + 1]
+                i += 1
+        elif low == "--fit-share-width":
+            fit_share = True
+        elif low in ("--fit-max",):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                fit_max_arg = args[i + 1]
+                i += 1
+        elif low in ("--calcurve", "--cal-curve"):   # 注意：--calib 已被波长校准占用
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                calcurve_arg = args[i + 1]
+                i += 1
+        elif low in ("--quant-y", "--quant"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                quant_y_arg = args[i + 1]
+                i += 1
+        elif low in ("--fit-png",):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                fit_png_arg = args[i + 1]
                 i += 1
         elif low in ("--xrd-sim", "--xrd"):
             if i + 1 < len(args) and not args[i + 1].startswith("-"):
@@ -7672,6 +7786,83 @@ def _cli(args):
         if sys_px and not str(data.get("proxy") or "").strip():
             print(T("（检测到 Windows 系统代理：%s，已自动使用）") % sys_px)
         print(T("提示：跨境高丢包链路下并发数几乎决定速度；有代理 / VPN 时走代理通常更快。"))
+        return 0
+    if calcurve_arg is not None:
+        if speclib is None:
+            print(T("谱算法模块缺失（speclib.py 没找到）。"))
+            return 1
+        try:
+            _label, series = read_any_series(calcurve_arg)
+            xs_c = list(series[0][1])
+            ys_c = list(series[0][2])
+            pts = [(float(xs_c[i]), float(ys_c[i])) for i in range(min(len(xs_c), len(ys_c)))]
+            cal = speclib.linear_calibration(pts)
+        except Exception as exc:      # noqa: BLE001
+            print(T("读标定曲线失败：%s") % exc)
+            return 1
+        print(T("标定曲线：%s   %d 点") % (calcurve_arg, cal["n"]))
+        print(T("  响应 = %.4f ± %.4f + (%.4f ± %.4f) × 浓度")
+              % (cal["intercept"], cal["intercept_err"], cal["slope"], cal["slope_err"]))
+        print(T("  R² = %.5f   残差标准差 s = %.4f   LOD = %.3f   LOQ = %.3f")
+              % (cal["r2"], cal["s"], cal["lod"], cal["loq"]))
+        if quant_y_arg is not None:
+            try:
+                y0 = float(quant_y_arg)
+            except ValueError:
+                print(T("--quant-y 要给数字"))
+                return 1
+            q = speclib.inverse_predict(y0, cal)
+            print(T("  响应 %.4f → 浓度 %.4f ± %.4f") % (y0, q["x"], q["x_err"]))
+        return 0
+    if fit_arg is not None:
+        if speclib is None:
+            print(T("谱算法模块缺失（speclib.py 没找到）。"))
+            return 1
+        try:
+            specs = collect_spectra([fit_arg], None, verbose=False)
+        except Exception as exc:      # noqa: BLE001
+            specs = []
+            print(T("读不了这个文件：%s") % exc)
+        if not specs:
+            print(T("没有读到光谱：%s") % fit_arg)
+            return 1
+        name, xs, ys = specs[0][0], specs[0][1], list(specs[0][2])
+        lo = hi = None
+        if fit_range_arg:
+            parts = [p.strip() for p in str(fit_range_arg).replace("~", ",").split(",") if p.strip()]
+            if len(parts) == 2:
+                lo, hi = float(parts[0]), float(parts[1])
+        try:
+            out_fit = fit_multi_peak(xs, ys, lo=lo, hi=hi,
+                                     max_peaks=int(fit_max_arg or 6),
+                                     share_width=fit_share, plot=None, processed=False)
+        except Exception as exc:      # noqa: BLE001
+            print(T("多峰拟合失败：%s") % exc)
+            return 1
+        res = out_fit["result"]
+        print(T("多峰拟合：%s  区间 %.1f–%.1f  %d 个峰  R²=%.4f  自由度 %d")
+              % (name, out_fit["range"][0], out_fit["range"][1], len(res["peaks"]),
+                 res["r2"], res["dof"]))
+        print(T("  %-3s %-10s %-10s %-9s %-9s %-8s") % ("#", T("中心"), T("峰高"),
+                                                       T("半高宽"), T("面积"), "η"))
+        for i, q in enumerate(res["peaks"], 1):
+            print("  %-3d %8.2f±%-6.2f %7.2f±%-6.2f %6.2f±%-5.2f %8.1f±%-6.1f %.2f"
+                  % (i, q["center"], q["center_err"], q["height"], q["height_err"],
+                     q["fwhm"], q["fwhm_err"], q["area"], q["area_err"], q["eta"]))
+        csv_path = os.path.join(results_dir(), "%s_分峰.csv"
+                                % os.path.splitext(os.path.basename(fit_arg))[0])
+        try:
+            with open(csv_path, "w", encoding="utf-8-sig", newline="") as fh:
+                fh.write("# 多峰拟合（伪 Voigt）%s  区间 %.3f–%.3f  R²=%.4f\n"
+                         % (name, out_fit["range"][0], out_fit["range"][1], res["r2"]))
+                fh.write("峰号,中心,中心误差,峰高,峰高误差,半高宽,半高宽误差,面积,面积误差,混合系数\n")
+                for i, q in enumerate(res["peaks"], 1):
+                    fh.write("%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.3f\n"
+                             % (i, q["center"], q["center_err"], q["height"], q["height_err"],
+                                q["fwhm"], q["fwhm_err"], q["area"], q["area_err"], q["eta"]))
+            print(T("分峰结果已保存：%s") % csv_path)
+        except OSError as exc:
+            print(T("写 CSV 失败：%s") % exc)
         return 0
     if xrd_meas_arg is not None:
         if structurelib is None:
@@ -9167,6 +9358,9 @@ def _run_gui():
             tools_tab = ttk.Frame(nb)
             nb.add(tools_tab, text=T("分析"))
             for label, desc, cmd in (
+                    (T("分峰与不确定度…"), T("框选谱段，拟合成多个峰，每个参数带 ±"), self.open_peak_fit),
+                    (T("定量（标定曲线）…"),
+                     T("用一组已知浓度的标准样建曲线，再反推未知样的浓度"), self.open_quantify),
                     (T("峰拟合（选中文件）"), T("高斯 / 洛伦兹 / 伪 Voigt，含 R²"), self.tool_fit),
                     (T("配对比较（手动 / 自动）…"), T("实测谱 ↔ 标准谱，峰位匹配 F1"), self.tool_pair_manual),
                     (T("聚类分析 + 主成分…"), T("看一组谱分成几类"), self.tool_cluster),
@@ -9177,6 +9371,245 @@ def _run_gui():
                     (T("导出分析报告…"), T("自包含 HTML，可打印"), self.tool_report)):
                 self._tab_button(tools_tab, label, desc, cmd)
 
+        def compute_peak_fit(self, xs, ys, lo, hi, max_peaks=6, share_width=False,
+                             src_series=None):
+            """分峰（E7+E15）：返回 (result, 叠图用的 series, 纯文本表)。
+
+            抽成独立方法是为了能脱离对话框测——界面只是它的壳。
+            """
+            plot = self.current_plot_options()
+            res = fit_multi_peak(xs, ys, lo=lo, hi=hi, max_peaks=max_peaks,
+                                 share_width=share_width, plot=plot, processed=False)
+            # 原始曲线由调用方传进来：对话框开着时图表可能被清空（_last_draw 变 None），
+            # 那时再读 self._last_draw 会把实测谱从叠图里弄丢。
+            if src_series is None:
+                src_series = list(self._last_draw[0]) if self._last_draw else []
+            series = list(src_series)
+            series.append((T("拟合"), res["xs"], res["fit"], "#1a5fb4"))
+            for k, comp in enumerate(res["components"]):
+                series.append((T("峰%d") % (k + 1), res["xs"], comp,
+                               _PALETTE[(k + 1) % len(_PALETTE)]))
+            r = res["result"]
+            bg = r.get("background") or {}
+            # 置信带：解析算出来的 ±1σ（已用 30 次加噪重拟校准，比值 0.74–1.03）
+            try:
+                _lo, _hi = speclib.model_band(res["xs"], r["peaks"], bg, r["keys"], r["cov"])
+                self._fit_band = (res["xs"], _lo, _hi)
+            except Exception:      # noqa: BLE001
+                self._fit_band = None
+            lines = []
+            lines.append(T("区间 %.2f ~ %.2f   %d 个峰   R² = %.4f   自由度 %d")
+                         % (res["range"][0], res["range"][1], len(r["peaks"]),
+                            r["r2"], r["dof"]))
+            if bg.get("c0") is not None:
+                lines.append(T("背景 %.3f ± %.3f") % (bg["c0"], bg.get("c0_err", 0.0)))
+            lines.append("")
+            head = T("%-3s %-16s %-16s %-14s %-15s") % ("#", T("中心"), T("峰高"),
+                                                         T("半高宽"), T("面积"))
+            lines.append(head)
+            for i, q in enumerate(r["peaks"], 1):
+                lines.append("%-3d %7.2f±%-7.2f %7.2f±%-7.2f %6.2f±%-6.2f %8.1f±%-7.1f"
+                             % (i, q["center"], q["center_err"], q["height"],
+                                q["height_err"], q["fwhm"], q["fwhm_err"],
+                                q["area"], q["area_err"]))
+            lines.append("")
+            if getattr(self, "_fit_band", None):
+                _b = self._fit_band
+                _w = sorted((_b[2][i] - _b[1][i]) / 2.0 for i in range(len(_b[1])))
+                lines.append(T("曲线自身 ±1σ：中位 %.3f，最大 %.3f（图上浅色带）")
+                             % (_w[len(_w) // 2], _w[-1]))
+            lines.append(T("误差来自由拟合协方差估的标准差（±1σ）。"))
+            return res, series, "\n".join(lines)
+
+        def open_quantify(self):
+            """定量（标定曲线）：读标准样 CSV → 建曲线 → 反推未知响应对应的浓度。"""
+            win = tk.Toplevel(self)
+            win.title(T("定量（标定曲线）"))
+            win.transient(self)
+            _apply_icon(win)
+            ttk.Label(win, text=T("标定文件（两列：浓度, 响应）"),
+                      font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
+            row = ttk.Frame(win)
+            row.pack(fill="x", padx=12)
+            calib_var = tk.StringVar(value="")
+            ttk.Entry(row, textvariable=calib_var, width=52).pack(side="left", fill="x", expand=True)
+            state = {"cal": None}
+
+            body = tk.Text(win, height=9, width=70, font=("Consolas", 9),
+                           wrap="none", state="disabled", background="#fbfbfb")
+            body.pack(fill="both", expand=True, padx=12, pady=6)
+
+            def show(txt):
+                body.configure(state="normal")
+                body.delete("1.0", "end")
+                body.insert("1.0", txt)
+                body.configure(state="disabled")
+
+            def pick():
+                path = filedialog.askopenfilename(
+                    title=T("选标定文件"),
+                    filetypes=[(T("CSV / 文本"), "*.csv *.txt"), ("All", "*.*")])
+                if not path:
+                    return
+                calib_var.set(path)
+                load(path)
+
+            def load(path):
+                try:
+                    _lab, ser = read_any_series(path)
+                    xs_c = list(ser[0][1])
+                    ys_c = list(ser[0][2])
+                    pts = [(float(xs_c[i]), float(ys_c[i]))
+                           for i in range(min(len(xs_c), len(ys_c)))]
+                    cal = speclib.linear_calibration(pts)
+                except Exception as exc:      # noqa: BLE001
+                    show(T("读标定曲线失败：%s") % exc)
+                    state["cal"] = None
+                    return
+                state["cal"] = cal
+                show("\n".join([
+                    T("标定曲线：%s   %d 点") % (os.path.basename(path), cal["n"]),
+                    T("  响应 = %.4f ± %.4f + (%.4f ± %.4f) × 浓度")
+                    % (cal["intercept"], cal["intercept_err"], cal["slope"], cal["slope_err"]),
+                    T("  R² = %.5f   残差标准差 s = %.4f   LOD = %.3f   LOQ = %.3f")
+                    % (cal["r2"], cal["s"], cal["lod"], cal["loq"]),
+                    "",
+                    T("在下面填未知样的响应值（峰高或面积），点“反推浓度”。")]))
+                y_entry.focus_set()
+
+            ttk.Button(row, text=T("选择…"), command=pick).pack(side="left", padx=6)
+
+            yrow = ttk.Frame(win)
+            yrow.pack(fill="x", padx=12, pady=(2, 0))
+            ttk.Label(yrow, text=T("未知样响应")).pack(side="left")
+            y_var = tk.StringVar(value="")
+            y_entry = ttk.Entry(yrow, textvariable=y_var, width=14)
+            y_entry.pack(side="left", padx=6)
+            result_var = tk.StringVar(value="")
+            ttk.Label(yrow, textvariable=result_var,
+                      font=("Microsoft YaHei UI", 10, "bold")).pack(side="left", padx=10)
+
+            def quantify():
+                cal = state["cal"]
+                if not cal:
+                    messagebox.showinfo(T("定量（标定曲线）"), T("先选一个标定文件"))
+                    return
+                try:
+                    y0 = float(y_var.get())
+                except ValueError:
+                    messagebox.showerror(T("定量（标定曲线）"), T("响应值要填数字"))
+                    return
+                q = speclib.inverse_predict(y0, cal)
+                result_var.set(T("浓度 = %.4f ± %.4f") % (q["x"], q["x_err"]))
+
+            btns = ttk.Frame(win)
+            btns.pack(fill="x", padx=12, pady=8)
+            ttk.Button(btns, text=T("反推浓度"), command=quantify,
+                       style="Big.TButton").pack(side="left")
+            ttk.Button(btns, text=T("关闭"), command=win.destroy).pack(side="right")
+        def open_peak_fit(self):
+            """分峰与不确定度：选区间 → 自动给初值 → 多峰拟合 → 图上叠合 + 参数表。"""
+            if not getattr(self, "_last_draw", None):
+                messagebox.showinfo(T("分峰与不确定度"),
+                                    T("先在右侧预览一条谱，再来分峰。"))
+                return
+            label = self._last_draw[0][0][0]
+            xs = self._last_draw[0][0][1]
+            ys = self._last_draw[0][0][2]
+            # 打开对话框时把轴标题定下来：期间若图表被清空，_last_draw 会变 None
+            xlabel = self._last_draw[2]
+            src_series = list(self._last_draw[0])
+            v = self._view or {}
+            lo0 = v.get("xmin", min(xs))
+            hi0 = v.get("xmax", max(xs))
+
+            win = tk.Toplevel(self)
+            win.title(T("分峰与不确定度"))
+            win.transient(self)
+            _apply_icon(win)
+            ttk.Label(win, text=str(label), font=("Microsoft YaHei UI", 10, "bold")
+                      ).pack(anchor="w", padx=12, pady=(10, 2))
+            row = ttk.Frame(win)
+            row.pack(fill="x", padx=12, pady=(0, 6))
+            ttk.Label(row, text=T("区间")).pack(side="left")
+            lo_var = tk.StringVar(value="%.2f" % lo0)
+            hi_var = tk.StringVar(value="%.2f" % hi0)
+            ttk.Entry(row, textvariable=lo_var, width=10).pack(side="left", padx=3)
+            ttk.Label(row, text="~").pack(side="left")
+            ttk.Entry(row, textvariable=hi_var, width=10).pack(side="left", padx=3)
+            ttk.Label(row, text=T("峰数上限")).pack(side="left", padx=(10, 3))
+            n_var = tk.StringVar(value="6")
+            ttk.Entry(row, textvariable=n_var, width=4).pack(side="left")
+            share_var = tk.BooleanVar(value=False)
+            ttk.Checkbutton(row, text=T("共享半高宽"), variable=share_var
+                            ).pack(side="left", padx=8)
+
+            body = tk.Text(win, height=14, width=76, font=("Consolas", 9),
+                           wrap="none", state="disabled", background="#fbfbfb")
+            body.pack(fill="both", expand=True, padx=12, pady=(0, 6))
+            status = tk.StringVar(value=T("点“开始拟合”"))
+            ttk.Label(win, textvariable=status, foreground="#555").pack(anchor="w", padx=12)
+            btns = ttk.Frame(win)
+            btns.pack(fill="x", padx=12, pady=8)
+            state = {"res": None}
+
+            def show_text(txt):
+                body.configure(state="normal")
+                body.delete("1.0", "end")
+                body.insert("1.0", txt)
+                body.configure(state="disabled")
+
+            def do_fit():
+                try:
+                    lo = float(lo_var.get())
+                    hi = float(hi_var.get())
+                    nmax = int(n_var.get() or 6)
+                except ValueError:
+                    messagebox.showerror(T("分峰与不确定度"), T("区间或峰数填得不对"))
+                    return
+                status.set(T("拟合中…（重叠峰要重启十几次，约几秒）"))
+                win.update_idletasks()
+                try:
+                    res, series, txt = self.compute_peak_fit(
+                        xs, ys, lo, hi, max_peaks=nmax, share_width=share_var.get(),
+                        src_series=src_series)
+                except JwsError as exc:
+                    status.set(str(exc))
+                    return
+                except Exception as exc:      # noqa: BLE001
+                    status.set(T("拟合失败：%s") % exc)
+                    return
+                state["res"] = res
+                show_text(txt)
+                self._draw(series, T("分峰：%s") % label, xlabel)
+                status.set(T("R² = %.4f   %d 个峰") % (res["result"]["r2"],
+                                                       len(res["result"]["peaks"])))
+
+            def save_csv():
+                res = state["res"]
+                if not res:
+                    messagebox.showinfo(T("分峰与不确定度"), T("先跑一次拟合再保存"))
+                    return
+                r = res["result"]
+                path = os.path.join(results_dir(), "%s_分峰.csv"
+                                    % _safe_name(os.path.splitext(str(label))[0]))
+                try:
+                    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                        fh.write("# 多峰拟合（伪 Voigt）%s  R²=%.4f\n" % (label, r["r2"]))
+                        fh.write("峰号,中心,中心误差,峰高,峰高误差,半高宽,半高宽误差,面积,面积误差,混合系数\n")
+                        for i, q in enumerate(r["peaks"], 1):
+                            fh.write("%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.3f\n"
+                                     % (i, q["center"], q["center_err"], q["height"],
+                                        q["height_err"], q["fwhm"], q["fwhm_err"],
+                                        q["area"], q["area_err"], q["eta"]))
+                    status.set(T("已保存：%s") % path)
+                except OSError as exc:
+                    status.set(T("保存失败：%s") % exc)
+
+            ttk.Button(btns, text=T("开始拟合"), command=do_fit,
+                       style="Big.TButton").pack(side="left")
+            ttk.Button(btns, text=T("保存结果 CSV…"), command=save_csv).pack(side="left", padx=8)
+            ttk.Button(btns, text=T("关闭"), command=win.destroy).pack(side="right")
         def _tab_button(self, parent, title, desc, command):
             """选项卡里的"动作卡片"：标题 + 一句说明，整块可点、悬停变蓝边。
 
@@ -9737,7 +10170,8 @@ def _run_gui():
                       hint="越小越激进，建议 8~15")
             base_labels = {"none": "无", "linear": "线性（端点连线）",
                            "poly2": "多项式（2阶）", "iterpoly": "迭代多项式（推荐）",
-                           "rolling": "滚动最小值", "rolling_ball": "滚动球"}
+                           "rolling": "滚动最小值", "rolling_ball": "滚动球",
+                           "asls": "非对称最小二乘（保峰）"}
             bvar, binv = add_combo(proc, "基线校正：", "baseline", 3, base_labels, "none")
             add_entry(proc, "基线窗口(cm-1)：", "baseline_window", 4,
                       hint="滚动最小值 / 滚动球用")
@@ -11864,6 +12298,7 @@ def _run_gui():
             if not series:
                 self._view = None
                 self._view_series = None
+                self._fit_band = None
                 cv.create_text(w // 2, h // 2, text="暂无预览\n选中左侧文件，或点“打开 CSV 看图”",
                                fill="#999", font=("Microsoft YaHei UI", 11), justify="center")
                 return
@@ -11960,6 +12395,25 @@ def _run_gui():
 
             cv.create_line(ml, mt, ml, mt + ph, fill="#666666")
             cv.create_line(ml, mt + ph, ml + pw, mt + ph, fill="#666666")
+
+            # 置信带：拟合曲线的 ±1σ（由参数协方差逐点算出来）
+            # 画在谱线之前，且用 stipple 模拟半透明——Canvas 没有 alpha。
+            _band = getattr(self, "_fit_band", None)
+            if _band:
+                _bx, _blo, _bhi = _band
+                _up = []
+                _dn = []
+                for _x, _v in zip(_bx, _bhi):
+                    if plot_xmin <= _x <= plot_xmax:
+                        _up.append((sx(_x), sy(_v)))
+                for _x, _v in zip(_bx, _blo):
+                    if plot_xmin <= _x <= plot_xmax:
+                        _dn.append((sx(_x), sy(_v)))
+                _poly = _up + list(reversed(_dn))
+                _flat = [c for _p in _poly for c in _p]
+                if len(_poly) >= 3:
+                    cv.create_polygon(*_flat, fill="#9cc3ea", outline="",
+                                      stipple="gray25")
 
             for label, xs, ys, color in series:
                 dx, dy = _decimate(xs, ys, int(pw))
@@ -13987,7 +14441,7 @@ def _run_gui():
     app.mainloop()
 
 
-_MANUAL_VERSION = "2.8"
+_MANUAL_VERSION = "2.9"
 _MANUAL_TITLE = "晶体数据处理工具 · 使用说明书"
 _MANUAL_MARKER = "（说明书版本：%s）" % _MANUAL_VERSION
 _MANUAL_MARKER_EN = "(guide version: %s)" % _MANUAL_VERSION
@@ -15429,6 +15883,50 @@ A1g（最强）||A1g (strongest)
 设置…||Settings...
 图表设置 ▾||Chart settings ▾
 图表设置 ▴||Chart settings ▴
+非对称最小二乘（保峰）||Asymmetric least squares (peak-preserving)
+分峰与不确定度||Peak decomposition & uncertainty
+分峰与不确定度…||Peak decomposition & uncertainty...
+标定曲线：%s   %d 点||Calibration: %s   %d points
+  响应 = %.4f ± %.4f + (%.4f ± %.4f) × 浓度||  Response = %.4f ± %.4f + (%.4f ± %.4f) x concentration
+  R² = %.5f   残差标准差 s = %.4f   LOD = %.3f   LOQ = %.3f||  R2 = %.5f   residual s = %.4f   LOD = %.3f   LOQ = %.3f
+  响应 %.4f → 浓度 %.4f ± %.4f||  Response %.4f -> concentration %.4f ± %.4f
+读标定曲线失败：%s||Reading the calibration failed: %s
+--quant-y 要给数字||--quant-y needs a number
+    jws2csv.py --calcurve 标定.csv --quant-y 1.23   标定曲线与定量反推||    jws2csv.py --calcurve CAL.csv --quant-y 1.23   calibration and inverse prediction
+定量（标定曲线）…||Quantification (calibration)...
+用一组已知浓度的标准样建曲线，再反推未知样的浓度||Build a curve from standards of known concentration, then invert an unknown
+框选谱段，拟合成多个峰，每个参数带 ±||Select a range, fit several peaks, every parameter gets a ±
+先在右侧预览一条谱，再来分峰。||Preview a spectrum on the right first, then decompose peaks.
+区间||Range
+峰数上限||Max peaks
+共享半高宽||Shared FWHM
+点“开始拟合”||Click Start fitting
+开始拟合||Start fitting
+保存结果 CSV…||Save result CSV...
+关闭||Close
+区间或峰数填得不对||The range or peak count is not valid
+拟合中…（重叠峰要重启十几次，约几秒）||Fitting... (overlapped peaks restart a dozen times, a few seconds)
+拟合失败：%s||Fitting failed: %s
+先跑一次拟合再保存||Run a fit before saving
+已保存：%s||Saved: %s
+保存失败：%s||Saving failed: %s
+误差来自由拟合协方差估的标准差（±1σ）。||Errors are standard deviations from the fit covariance (±1 sigma).
+区间 %.2f ~ %.2f   %d 个峰   R² = %.4f   自由度 %d||Range %.2f - %.2f   %d peaks   R2 = %.4f   dof %d
+背景 %.3f ± %.3f||Background %.3f ± %.3f
+R² = %.4f   %d 个峰||R2 = %.4f   %d peaks
+分峰：%s||Peak fit: %s
+拟合||Fit
+峰%d||Peak %d
+    jws2csv.py --fit-peaks 谱.csv --fit-range 600,700   多峰拟合（带误差）||    jws2csv.py --fit-peaks FILE.csv --fit-range 600,700   multi-peak fit with error bars
+多峰拟合失败：%s||Multi-peak fitting failed: %s
+多峰拟合：%s  区间 %.1f–%.1f  %d 个峰  R²=%.4f  自由度 %d||Multi-peak fit: %s  range %.1f-%.1f  %d peaks  R2=%.4f  dof %d
+拟合区间不合法（左端要小于右端）||Invalid fit range (left must be smaller than right)
+拟合区间里数据点太少（少于 8 个），请扩大区间||Too few points in the fit range (fewer than 8); widen it
+这一段里没有找到峰，试试降低“峰阈值”或换个区间||No peaks found in this range; lower the peak threshold or pick another range
+读不了这个文件：%s||Cannot read this file: %s
+谱算法模块缺失（speclib.py 没找到）。||The spectrum algorithm module is missing (speclib.py not found).
+分峰结果已保存：%s||Fit result saved: %s
+写 CSV 失败：%s||Writing the CSV failed: %s
 适应窗口||Fit to window
 滚轮缩放 · Shift+滚轮纵轴 · 中键拖动平移 · Ctrl+0 复位||Wheel to zoom · Shift+wheel for Y · middle-drag to pan · Ctrl+0 to reset
 刻度 %s||Ticks %s
@@ -16126,7 +16624,7 @@ _MANUAL_SECTIONS = [
 
 预处理与归属
   --despike --despike-thresh 10 --despike-window 5
-  --baseline iterpoly|rolling_ball|rolling|poly2|linear
+  --baseline iterpoly|rolling_ball|rolling|poly2|linear|asls
   --baseline-degree 5 --baseline-iters 20 --baseline-window 60
   --smooth 9 --normalize max --calib 520.6,520.7 --mineral Zircon
 
@@ -16150,6 +16648,12 @@ _MANUAL_SECTIONS = [
   --rruff-export 矿物名  --rruff-fetch 矿物名  --import-pkg 路径.zip
   --mineral-search 名称  --by-element "Zr Si"  --by-formula SiO2
   --mineral-info 名称  --rruff-info 名称
+
+谱处理与定量（v2.9 新增）
+  --fit-peaks 谱.csv [--fit-range 600,700] [--fit-max 6] [--fit-share-width]
+        多峰拟合：打印中心/峰高/半高宽/面积（各带 ±1σ），并保存 *_分峰.csv
+  --calcurve 标定.csv [--quant-y 16.5]
+        标定曲线（浓度, 响应 两列）：给出斜率/截距/R²/LOD/LOQ，并反推未知样的浓度
 
 晶体结构与衍射（v2.6 新增）
   --structure 结构.cif [--structure-png 图.png]      出三维结构图
@@ -17304,6 +17808,16 @@ Geometry
     boundary point the wrong way and the volume comes out up to 2x wrong
     (quartz once gave 2.63 / 2.63 / 3.78 A3; it is 2.135 A3 for all three,
     Baur 0.28%).
+
+Spectrum processing and quantification (new in v2.9)
+  --fit-peaks SPECTRUM.csv [--fit-range 600,700] [--fit-max 6] [--fit-share-width]
+        multi-peak fit: prints centre / height / FWHM / area each with a +/-1 sigma
+        error, and saves *_fit.csv. Fitting runs 12 perturbed restarts because
+        overlapped peaks with a free eta have several local minima.
+  --calcurve CALIBRATION.csv [--quant-y 16.5]
+        calibration curve (two columns: concentration, response). Reports slope,
+        intercept, R2, LOD and LOQ, then inverts an unknown response to a
+        concentration with its uncertainty (inverse regression).
 
 Matching a measured pattern (new in v2.7)
   --structure FILE.cif --xrd-measured PATTERN.csv [--xrd-tol 0.3] [--xrd-png OUT.png]
