@@ -245,5 +245,37 @@ _pex = sum(_pred) / len(_pred)
 check("反推浓度的误差与实际散布同量级（0.6–1.8 倍）",
       0.6 <= (_pex / _sdx if _sdx else 0) <= 1.8,
       "报告 %.4f / 实际 %.4f" % (_pex, _sdx))
+
+
+print("=== E16 多段拼接 ===")
+def _ramp(vs, k=0.05, b=100.0):
+    return [b + k * v for v in vs]
+
+
+_x1 = [400.0 + i * 0.5 for i in range(401)]
+_x2 = [550.0 + i * 0.5 for i in range(501)]
+_y1 = _ramp(_x1)
+_y2 = [v * 1.05 for v in _ramp(_x2)]
+_sx, _sy, _si = S.stitch([(_x1, _y1), (_x2, _y2)])
+check("拼接识别出 1 处接缝", len(_si["seams"]) == 1, _si["seams"])
+check("覆盖 400–800", abs(_si["x_range"][0] - 400) < 1e-9 and abs(_si["x_range"][1] - 800) < 1e-9,
+      _si["x_range"])
+check("x 单调递增", all(_sx[i] < _sx[i + 1] for i in range(len(_sx) - 1)))
+_d = [abs(_sy[i + 1] - _sy[i]) for i in range(len(_sy) - 1)]
+check("接缝处没有台阶（相邻点跳变 < 1）", max(_d) < 1.0, "最大 %.3f" % max(_d))
+
+_xa = [400.0 + i for i in range(100)]
+_xb = [600.0 + i for i in range(100)]
+_gx, _gy, _gi = S.stitch([(_xa, _ramp(_xa)), (_xb, _ramp(_xb))])
+check("断档被记录", len(_gi["gaps"]) == 1, _gi["gaps"])
+check("断档时两段都保留", _gi["points"] == 200, _gi["points"])
+
+_raised = False
+try:
+    S.stitch([])
+except ValueError:
+    _raised = True
+check("空输入报错", _raised)
+
 print("\nspeclib 自测：通过 %d 项，失败 %d 项" % (ok[0], ok[1]))
 sys.exit(1 if ok[1] else 0)

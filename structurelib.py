@@ -45,6 +45,57 @@ def _tables():
     return D
 
 
+
+
+# ---- 球体贴图缓存（渲染质量优化）----
+# 每个 (半径, 颜色, 明度) 只生成一次，之后直接 paste。比每个原子画 30 个同心圆快得多，
+# 也比"平涂圆 + 一个小高光"更像球：边缘暗、偏左上亮，符合单光源直觉。
+_BALL_CACHE = {}
+
+
+def _ball_sprite(radius, color, shade=1.0, alpha=255):
+    """生成一个带径向渐变的球体贴图（RGBA）。"""
+    key = (int(radius), tuple(color), round(float(shade), 3), int(alpha))
+    hit = _BALL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    r = max(1, int(radius))
+    size = r * 2 + 2
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    base = [c * float(shade) for c in color]
+    cx = cy = size / 2.0
+    for k in range(r, 0, -1):
+        t = k / float(r)                       # 1 = 边缘，0 = 圆心
+        # 光照：左上亮、右下暗；用 1 - t^2 做球面法向的近似。
+        # 底亮度从 0.55 提到 0.68：小原子（O 只有 8px 半径）边缘全黑会像个甜甜圈。
+        lit = 0.68 + 0.32 * (1.0 - t * t)
+        # 左上那一侧再亮一点（方向性），右下略压暗
+        ox = -r * 0.28 * (1.0 - t)
+        oy = -r * 0.28 * (1.0 - t)
+        col = tuple(min(255, int(max(0, c * lit + 40 * (1.0 - t) ** 3 * (c / 255.0))))
+                    for c in base)
+        d.ellipse([cx - k + ox, cy - k + oy, cx + k + ox, cy + k + oy], fill=col + (alpha,))
+    # 镜面高光：左上一个小亮点。只有漫反射的球看起来像"塑料"，加了高光才有体积感
+    # （VESTA / 3Dmol 的球都是"漫反射 + 一点镜面"两层）。
+    if r >= 4:
+        hr = max(1.0, r * 0.30)
+        hx = cx - r * 0.34
+        hy = cy - r * 0.36
+        d.ellipse([hx - hr, hy - hr, hx + hr, hy + hr],
+                  fill=(min(255, int(base[0] * 0.35 + 165)),
+                        min(255, int(base[1] * 0.35 + 165)),
+                        min(255, int(base[2] * 0.35 + 165)),
+                        int(alpha * 0.55)))
+    # 最外一圈画一道稍暗的轮廓，深色背景上轮廓才不会糊掉
+    d.ellipse([cx - r, cy - r, cx + r, cy + r],
+              outline=(max(0, int(base[0] * 0.45)), max(0, int(base[1] * 0.45)),
+                       max(0, int(base[2] * 0.45)), min(255, alpha)),
+              width=1)
+    _BALL_CACHE[key] = img
+    return img
+
+
 def element_radius(sym):
     return _tables().RADII.get(sym, 1.40)
 
@@ -905,6 +956,19 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
     if not atoms:
         raise StructureError("no_atoms")
 
+    # 显示控制：先按元素过滤，再按 rep 复制（顺序不能反——
+    # 先复制再过滤会把重复工作做 na*nb*nc 遍）
+    _hide = set(opts.get("hide_elements") or [])
+    if _hide:
+        model = filter_elements(model, _hide)
+        atoms = model["atoms"]
+    _rep = opts.get("repeat")
+    if _rep and any(int(v) > 1 for v in _rep):
+        model = replicate_model(model, _rep)
+        atoms = model["atoms"]
+    if not atoms:
+        raise StructureError("no_atoms")
+
     # ---------------- 版面：先给文字留位，再把结构塞进剩下的区域 ----------------
     # 以前文字是"画完结构再往上压"，图例必然盖住右上角的原子。现在反过来：
     # 标题带 / 图例带 / 信息带先占好位置，结构只往 plot 矩形里放，天然不遮挡。
@@ -917,7 +981,17 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
     f_size_title = max(12, int(height / 30))
     f_size_note = max(9, int(height / 52))
     title_band = (f_size_title * 2.2) if title_text else 0.0
-    info_band = (f_size_note * 2.2) if show_info else 0.0
+    # 信息带高度按实际行数算：用户可能只要一行，也可能要五六行（晶胞/键长/配位/BVS）
+    _pre_info = []
+    if show_info:
+        if opts.get("info_text"):
+            _pre_info = str(opts["info_text"]).split("\n")
+        else:
+            try:
+                _pre_info = summary_lines(model, opts.get("info_items"))
+            except Exception:      # noqa: BLE001
+                _pre_info = []
+    info_band = (f_size_note * (1.4 + 1.15 * max(1, len(_pre_info)))) if show_info else 0.0
     row_h = f_size_note * 1.9
     legend_w = 132.0 if (legend_pos == "right" and counts) else 0.0
     legend_band = (row_h * len(counts) + 6) if (legend_pos in ("top", "bottom") and counts) else 0.0
@@ -958,8 +1032,35 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
     span_x = (max(p[0] for p in pts) - min(p[0] for p in pts)) / 2.0 or 1.0
     span_y = (max(p[1] for p in pts) - min(p[1] for p in pts)) / 2.0 or 1.0
     max_z = max(abs(p[2]) for p in pts) or 1.0
-    # 0.92：留一点边，别让球贴着框
-    scale = (min(plot_w / (2.0 * span_x), plot_h / (2.0 * span_y)) * 0.92) * zoom
+    # 只按"原子云"定尺寸，晶胞框允许略微出画。
+    # 之前用"原子 + 晶胞角点"的包围盒：角的跨度比原子大一圈，
+    # 结构只占画面宽度 48%，四周全是空的（实测 800×600）。
+    # 尺寸按"透视投影后的原子云"来定：
+    # 早期用正交包围盒算 scale，但近处原子会被透视放大到 1.7 倍，
+    # 结果边缘原子被裁出画布；改成直接量透视后的最大偏移。
+    # 0.94：留一点点边，别让球贴着框。
+    def _persp_raw(point):
+        if not perspective:
+            return 1.0
+        return 1.0 / (1.0 + _rotate(point, yaw, pitch)[2] / (2.4 * max_z))
+
+    # 尺寸按**原子云**定（不是"原子 + 晶胞角点"）：
+    # 角点的跨度往往比原子大一圈，按它定尺寸会让结构只占画面一半、四周全空。
+    # 代价是晶胞框可能出画——所以下面画框时会裁到 plot 矩形里，不会压到图例上。
+    _half_w = 1.0
+    _half_h = 1.0
+    for _a in atoms:
+        _rx, _ry, _rz = _rotate(_a["cart"], yaw, pitch)
+        _pf = _persp_raw(_a["cart"])
+        _half_w = max(_half_w, abs((_rx - mid_x) * _pf))
+        _half_h = max(_half_h, abs((_ry - mid_y) * _pf))
+    # 还要给"球半径"留位置：上面算的是原子中心的跨度，
+    # 球的半径（rad = r·scale·0.46·透视）会让边缘原子戳出 plot。
+    # 透视最远/最近的比例是 1.71，这里全额计入。
+    _max_vr = max((a.get("r") or 0.3) for a in atoms) if atoms else 0.5
+    _pad_world = _max_vr * 0.46 * 1.75
+    scale = (min(plot_w / (2.0 * (_half_w + _pad_world)),
+                 plot_h / (2.0 * (_half_h + _pad_world))) * 0.94) * zoom
 
     def persp_of(point):
         """透视因子：z 越大越远、越小（负得越多）越近。半径与位置共用它。"""
@@ -982,8 +1083,41 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
                 diff = sum(1 for t in range(3) if ((a >> t) & 1) != ((b >> t) & 1))
                 if diff == 1:
                     edges.append((a, b))
+        # 框按 plot 矩形裁剪：结构铺满画面时角点会出界，
+        # 不裁就会画到图例/信息行上去（自测会报重叠面积 240 / 8008）。
+        # plot 在超采样坐标里是 plot_x0..plot_x1 / plot_y0..plot_y1
+        _px0, _py0 = plot_x0 * scale_up, plot_y0 * scale_up
+        _px1, _py1 = plot_x1 * scale_up, plot_y1 * scale_up
+
+        def _clip_line(x0, y0, x1, y1):
+            """Liang–Barsky 直线裁剪，返回裁剪后的端点或 None。"""
+            dx = x1 - x0
+            dy = y1 - y0
+            t0, t1 = 0.0, 1.0
+            for p, q in ((-dx, x0 - _px0), (dx, _px1 - x0),
+                         (-dy, y0 - _py0), (dy, _py1 - y0)):
+                if abs(p) < 1e-12:
+                    if q < 0:
+                        return None
+                    continue
+                r = q / p
+                if p < 0:
+                    if r > t1:
+                        return None
+                    if r > t0:
+                        t0 = r
+                else:
+                    if r < t0:
+                        return None
+                    if r < t1:
+                        t1 = r
+            return (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy)
+
         for a, b in edges:
-            draw.line([scr[a][0], scr[a][1], scr[b][0], scr[b][1]],
+            _seg = _clip_line(scr[a][0], scr[a][1], scr[b][0], scr[b][1])
+            if _seg is None:
+                continue
+            draw.line([_seg[0], _seg[1], _seg[2], _seg[3]],
                       fill=(90, 104, 126, 150), width=max(1, scale_up // 2 + 1))
 
     # ---------------- 画家算法：键 / 多面体面 / 原子放进同一个列表排序 ----------------
@@ -999,8 +1133,17 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
         sa = project(atoms[bond["i"]]["cart"])
         sb = project(atoms[bond["j"]]["cart"])
         # 键要让给两端的原子：减一点深度，同深度时原子压在上面
+        # 屏幕半径：和画球时用同一套公式，锥形键的粗细才对得上
+        _ai = atoms[bond["i"]]
+        _aj = atoms[bond["j"]]
+        _vis_i = _ai["r"] * (1.9 if style == "spacefill" else
+                             0.22 if style == "wire" else 1.0)
+        _vis_j = _aj["r"] * (1.9 if style == "spacefill" else
+                             0.22 if style == "wire" else 1.0)
+        _ra = max(1.2 * scale_up, _vis_i * scale * 0.46 * persp_of(_ai["cart"]))
+        _rb = max(1.2 * scale_up, _vis_j * scale * 0.46 * persp_of(_aj["cart"]))
         items.append(((sa[2] + sb[2]) * 0.5 - 1e-3, 0,
-                      (sa, sb, atoms[bond["i"]], atoms[bond["j"]])))
+                      (sa, sb, atoms[bond["i"]], atoms[bond["j"]], _ra, _rb)))
 
     if style == "poly":
         # 先把"周期像上的顶点原子"补画出来：不补的话多面体顶点悬空，
@@ -1041,18 +1184,59 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
         rad = max(1.2 * scale_up, visual * scale * 0.46 * persp_of(atom["cart"]))
         items.append((depth, 2, (sx, sy, rad, atom, index)))
 
+    # ---- 磁矩箭头（C7）：magnetic_arrows 早就算好了 3D 端点，这里只做投影与绘制 ----
+    arrow_count = 0
+    arrow_items = []
+    if opts.get("magnetic", True):
+        try:
+            _ms = opts.get("magnetic_scale")
+            _arrows = magnetic_arrows(model, scale=float(_ms) if _ms else None)
+        except Exception:      # noqa: BLE001
+            _arrows = []
+        for _arr in _arrows:
+            _sx, _sy, _sd = project(_arr["start"])
+            _ex, _ey, _ed = project(_arr["end"])
+            # 指向观察者用"末端比起点更近"判断：这是唯一能在 2D 投影里保留的方向信息
+            _sign = 1.0 if _ed < _sd else -1.0
+            # 不放进深度排序：箭头是"标注"，不是实体，
+            # 混进排序会被前面的原子挡住（实测只露出 14 个像素）。
+            arrow_items.append(((_sx, _sy), (_ex, _ey), _arr["magnitude"], _sign))
+            arrow_count += 1
+
     items.sort(key=lambda it: it[0])
     atom_draws = []          # (depth, sx, sy, rad, atom, index) —— 供 geometry 回传
     draw_order = []          # 原子索引的绘制顺序（远→近），供自测核对遮挡
     for _depth, kind, payload in items:
         if kind == 0:
-            sa, sb, a1, a2 = payload
+            sa, sb, a1, a2, ra, rb = payload
+            # 锥形键：宽度按两端球的半径收，画成四边形而不是等宽线——
+            # 等宽线在两端会"戳进"球里，看着像牙签插在球上（VESTA/3Dmol 都按锥形画）。
+            dx = sb[0] - sa[0]
+            dy = sb[1] - sa[1]
+            seg = math.hypot(dx, dy) or 1.0
+            nx, ny = -dy / seg, dx / seg
+            # 键的粗细取半径的一小部分，并且不小于 1 像素
+            ta = max(1.0, ra * 0.16)
+            tb = max(1.0, rb * 0.16)
             mid = ((sa[0] + sb[0]) * 0.5, (sa[1] + sb[1]) * 0.5)
-            w = max(2, int(2.6 * scale_up))
-            draw.line([sa[0], sa[1], mid[0], mid[1]],
-                      fill=element_color(a1["element"]) + (255,), width=w)
-            draw.line([mid[0], mid[1], sb[0], sb[1]],
-                      fill=element_color(a2["element"]) + (255,), width=w)
+            tm = (ta + tb) * 0.5
+            # 两半各用自己的元素颜色，四边形顶点 = 端点 ± 法向 × 半径
+            for (p0, t0, p1, t1, el) in ((sa, ta, mid, tm, a1["element"]),
+                                         (mid, tm, sb, tb, a2["element"])):
+                c = element_color(el)
+                quad = [(p0[0] + nx * t0, p0[1] + ny * t0),
+                        (p1[0] + nx * t1, p1[1] + ny * t1),
+                        (p1[0] - nx * t1, p1[1] - ny * t1),
+                        (p0[0] - nx * t0, p0[1] - ny * t0)]
+                draw.polygon(quad, fill=c + (255,))
+                # 亮芯：沿法向偏移一点点，模拟圆柱受光
+                hi = tuple(min(255, int(v + (255 - v) * 0.40)) for v in c)
+                off = max(0.5, (t0 + t1) * 0.28)
+                quad_hi = [(p0[0] + nx * (t0 * 0.55 + off), p0[1] + ny * (t0 * 0.55 + off)),
+                           (p1[0] + nx * (t1 * 0.55 + off), p1[1] + ny * (t1 * 0.55 + off)),
+                           (p1[0] + nx * off, p1[1] + ny * off),
+                           (p0[0] + nx * off, p0[1] + ny * off)]
+                draw.polygon(quad_hi, fill=hi + (170,))
         elif kind == 1:
             scr3, element = payload
             color = element_color(element)
@@ -1064,17 +1248,30 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
             atom_draws.append((_depth, sx, sy, rad, atom, atom_index))
             color = element_color(atom["element"])
             alpha = 255 if atom["occ"] >= 0.95 else 150
-            fade = max(0.45, min(1.0, (_depth + max_z) / (2.0 * max_z)))
-            shade = tuple(int(c * fade) for c in color)
-            draw.ellipse([sx - rad, sy - rad, sx + rad, sy + rad],
-                         fill=shade + (alpha,), outline=(20, 24, 32, 120))
-            hi = (min(255, int(shade[0] + (255 - shade[0]) * 0.55)),
-                  min(255, int(shade[1] + (255 - shade[1]) * 0.55)),
-                  min(255, int(shade[2] + (255 - shade[2]) * 0.55)))
-            rr = rad * 0.55
-            draw.ellipse([sx - rr - rad * 0.18, sy - rr - rad * 0.18,
-                          sx + rr - rad * 0.18, sy + rr - rad * 0.18],
-                         fill=hi + (150,))
+            # 远雾下限从 0.45 提到 0.62：最远的原子原来暗到看不清结构，
+            # 而深度线索已经由"半径随透视缩小"提供了，不需要再压这么狠。
+            fade = max(0.62, min(1.0, (_depth + max_z) / (2.0 * max_z)))
+            # 用带渐变的球体贴图替换"平涂圆 + 小高光"：边缘暗、左上亮，
+            # 深浅由远处雾化系数 fade 控制（不额外压暗，否则暗场里会糊成一团黑）
+            sprite = _ball_sprite(rad, color, shade=fade, alpha=alpha)
+            img.paste(sprite, (int(sx - sprite.width / 2), int(sy - sprite.height / 2)),
+                      sprite)
+
+    # ---- 箭头统一画在所有原子之后（标注层），保证不被遮挡 ----
+    for (ax, ay), (bx, by), _mag, _sign in arrow_items:
+        # 颜色避开元素色：O 红、Mg 绿，早期用红/蓝直接糊在氧键上看不出来
+        _col = (226, 58, 200, 240) if _sign > 0 else (40, 196, 224, 240)
+        _w = max(2, int(3.0 * scale_up))
+        draw.line([ax, ay, bx, by], fill=_col, width=_w)
+        _dx, _dy = bx - ax, by - ay
+        _len = math.hypot(_dx, _dy)
+        if _len > 1e-6:
+            _ux, _uy = _dx / _len, _dy / _len
+            _hl = max(4.0 * scale_up, _len * 0.45)
+            _hx, _hy = bx - _ux * _hl, by - _uy * _hl
+            _px, _py = -_uy * _hl * 0.5, _ux * _hl * 0.5
+            draw.polygon([(bx, by), (_hx + _px, _hy + _py), (_hx - _px, _hy - _py)],
+                         fill=_col)
 
     # ---------------- 文字层（降采样后再画，保证清晰；位置全在预留带里） ----------------
     img = img.resize((width, height), Image.LANCZOS)
@@ -1093,13 +1290,20 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
                           round(pad + title_band))
 
     drawn_bonds = sum(1 for b in model["bonds"] if not b.get("image"))
-    info_text = str(opts.get("info_text") or "") or "%s  ·  %d 原子  ·  %d 键（晶胞内，另 %d 条跨周期像）" % (
-        model.get("sg_name") or ("IT %s" % model["it_number"] if model.get("it_number") else ""),
-        len(atoms), drawn_bonds, len(model["bonds"]) - drawn_bonds)
+    if opts.get("info_text"):
+        _info_lines = str(opts["info_text"]).split("\n")
+    elif _pre_info:
+        _info_lines = _pre_info
+    else:
+        _info_lines = ["%s  ·  %d 原子  ·  %d 键（晶胞内，另 %d 条跨周期像）" % (
+            model.get("sg_name") or ("IT %s" % model["it_number"] if model.get("it_number") else ""),
+            len(atoms), drawn_bonds, len(model["bonds"]) - drawn_bonds)]
     if show_info:
-        iy = height - pad - f_size_note * 1.25
-        draw.text((pad, iy), info_text, font=f_note,
-                  fill=opts.get("info_color") or (150, 162, 180))
+        _icol = opts.get("info_color") or (150, 162, 180)
+        _n = len(_info_lines)
+        for _k, _ln in enumerate(_info_lines):
+            _iy = height - pad - f_size_note * (1.25 + 1.15 * (_n - 1 - _k))
+            draw.text((pad, _iy), _ln, font=f_note, fill=_icol)
         boxes["info"] = (round(pad), round(height - pad - info_band),
                          round(width - pad), round(height - pad))
 
@@ -1153,6 +1357,7 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
             "atoms": final,
             "image": img,
             "bonds": len(model["bonds"]),
+            "arrows": arrow_count,
             "counts": counts,
             "width": width,
             "height": height,
@@ -2262,7 +2467,12 @@ _MOMENT_TAGS = (("_atom_site_moment_cartn_x", "_atom_site_moment_cartn_y",
                  "_atom_site_moment.crystalaxis_z"))
 
 
-def magnetic_arrows(model, scale=1.0):
+def magnetic_arrows(model, scale=None):
+    """把带磁矩的原子转成箭头端点。
+
+    长度默认按晶胞尺寸取（0.12×平均边长，限制在 0.6–3.0 Å）——
+    固定 1.2 Å 在 20 Å 的大晶胞里短得看不见，在 5 Å 的小晶胞里又戳出画外。
+    """
     """把带磁矩的原子转成箭头端点（沿磁矩方向，长度按阿托姆占位度缩放）。"""
     arrows = []
     for atom in model["atoms"]:
@@ -2273,7 +2483,11 @@ def magnetic_arrows(model, scale=1.0):
         if mag <= 1e-9:
             continue
         unit = [v / mag for v in moment]
-        length = 1.2 * scale
+        if scale is None:
+            cell = model.get("cell") or (10.0, 10.0, 10.0)
+            length = max(0.6, min(3.0, 0.12 * (sum(cell) / 3.0)))
+        else:
+            length = 1.2 * float(scale)
         start = atom["cart"]
         end = [start[i] + unit[i] * length for i in range(3)]
         arrows.append({"index": model["atoms"].index(atom), "element": atom["element"],
@@ -2393,14 +2607,28 @@ def pseudo_voigt(x, fwhm, eta=0.5):
 
 
 def powder_pattern(model, wavelength=CUKA, two_theta=(5.0, 90.0), fwhm=0.12,
-                   eta=0.5, step=None, d_min=None):
-    """模拟粉末衍射：返回曲线 + 反射列表（相对强度，归一化到 100）。"""
+                   eta=0.5, step=None, d_min=None, caglioti=None):
+    """模拟粉末衍射：返回曲线 + 反射列表（相对强度，归一化到 100）。
+
+    caglioti=(U, V, W) 时，每个反射用 FWHM = sqrt(U·tan²θ + V·tanθ + W)，
+    角度越高峰越宽——和实测谱对得上；不给则所有反射共用一个 fwhm（默认 0.12°）。
+    """
     cell = model["cell"]
     lo, hi = float(two_theta[0]), float(two_theta[1])
     if hi <= lo:
         raise StructureError("bad_range")
+    use_cag = bool(caglioti) and len(tuple(caglioti)) == 3
+    widest = float(fwhm)
+    if use_cag:
+        _u, _v, _w = [float(x) for x in caglioti]
+        for _tt in (lo, hi):
+            _th = math.radians(_tt / 2.0)
+            _t = math.tan(_th)
+            _val = _u * _t * _t + _v * _t + _w
+            if _val > 0:
+                widest = max(widest, math.sqrt(_val))
     if step is None:
-        step = max(0.005, min(0.02, fwhm / 6.0))
+        step = max(0.005, min(0.02, widest / 6.0))
     n = int((hi - lo) / step) + 1
     xs = [lo + i * step for i in range(n)]
     ys = [0.0] * n
@@ -2426,11 +2654,18 @@ def powder_pattern(model, wavelength=CUKA, two_theta=(5.0, 90.0), fwhm=0.12,
             continue
         reflections.append({"h": h, "k": k, "l": l, "d": d, "two_theta": tt,
                             "q": q, "i": inten, "f": abs(f)})
-        # 累加到曲线
-        half = int(3.0 * fwhm / step) + 1
+        # 累加到曲线（每个反射的展宽可以不同）
+        if use_cag:
+            _th = math.radians(tt / 2.0)
+            _t = math.tan(_th)
+            _val = _u * _t * _t + _v * _t + _w
+            fwhm_i = math.sqrt(_val) if _val > 0 else 0.02
+        else:
+            fwhm_i = float(fwhm)
+        half = int(3.0 * fwhm_i / step) + 1
         centre = (tt - lo) / step
         for idx in range(max(0, int(centre) - half), min(n, int(centre) + half + 2)):
-            ys[idx] += inten * pseudo_voigt(xs[idx] - tt, fwhm, eta)
+            ys[idx] += inten * pseudo_voigt(xs[idx] - tt, fwhm_i, eta)
 
     peak = max(ys) if ys else 0.0
     if peak <= 0:
@@ -2459,6 +2694,7 @@ def powder_pattern(model, wavelength=CUKA, two_theta=(5.0, 90.0), fwhm=0.12,
         "labelled": labelled,
         "wavelength": wavelength,
         "fwhm": fwhm,
+        "caglioti": tuple(caglioti) if use_cag else None,
         "range": (lo, hi),
         "count": len(reflections),
         "cell_volume": model.get("volume"),
@@ -2606,3 +2842,501 @@ def distortion(model):
     return rows
 
 
+
+
+# ---- 键价和（BVS）：Brown & Altermatt 的 R0 参数，b = 0.37 Å ----
+# 只收常见"阳离子–O"的 R0；表里没有的离子对会明确报"未知"，不瞎猜。
+BOND_VALENCE_R0 = {
+    "Si": 1.624, "Al": 1.651, "Mg": 1.693, "Ca": 1.967, "Na": 1.803,
+    "K": 2.132, "Li": 1.466, "Ti": 1.815, "Zr": 2.005, "Fe2": 1.734,
+    "Fe3": 1.759, "Mn2": 1.790, "Mn3": 1.760, "Zn": 1.704, "Cu2": 1.679,
+    "Ni": 1.654, "Cr3": 1.724, "C": 1.390, "P": 1.617, "S6": 1.624,
+    "B": 1.371, "Be": 1.381, "Ba": 2.285, "Sr": 2.118, "Rb": 2.263,
+}
+
+
+def bond_valence_sum(model, b=0.37, r0_table=None):
+    """逐原子的键价和 Σ exp((R0−d)/b)，用于判氧化态、查 CIF 合理性。
+
+    返回 {"rows": [...], "summary": {...}, "unknown_pairs": [...], "missing": [...]}。
+    表里查不到的阳离子不参与求和，并在 missing 里列出——宁可说"不知道"，
+    也不要拿一个错的 R0 算出一个像模像样的数。
+    """
+    table = dict(BOND_VALENCE_R0 if r0_table is None else r0_table)
+    atoms = model["atoms"]
+    n = len(atoms)
+    per_atom = [0.0] * n
+    unknown = set()
+    missing = set()
+
+    def _r0(sym):
+        """元素符号 → R0；带氧化态后缀的（Fe2/Fe3）先精确匹配，再退回元素。"""
+        if sym in table:
+            return table[sym]
+        for key in table:
+            if key.startswith(sym) and key[len(sym):].isdigit():
+                return table[key]
+        return None
+
+    for bond in model["bonds"]:
+        ia, ib = bond["i"], bond["j"]
+        ea = atoms[ia]["element"]
+        eb = atoms[ib]["element"]
+        ca, an = ea, eb
+        if ea in ANIONS and eb not in ANIONS:
+            ca, an = eb, ea
+        elif ea in ANIONS and eb in ANIONS:
+            continue
+        if an != "O":
+            unknown.add((ca, an))
+            continue
+        r0 = _r0(ca)
+        if r0 is None:
+            missing.add(ca)
+            continue
+        s = math.exp((r0 - float(bond["d"])) / b)
+        per_atom[ia] += s
+        per_atom[ib] += s
+
+    rows = []
+    for i, atom in enumerate(atoms):
+        if atom["element"] in ANIONS:
+            continue
+        if per_atom[i] <= 0:
+            continue
+        rows.append({"index": i, "element": atom["element"], "bvs": per_atom[i]})
+
+    summary = {}
+    for row in rows:
+        summary.setdefault(row["element"], []).append(row["bvs"])
+    for el, vals in summary.items():
+        vs = sorted(vals)
+        summary[el] = {"n": len(vs), "mean": sum(vs) / len(vs),
+                       "min": vs[0], "max": vs[-1]}
+
+    for row in rows:
+        near = round(row["bvs"])
+        row["oxidation"] = near
+        row["deviation"] = row["bvs"] - near
+    return {"rows": rows, "summary": summary,
+            "unknown_pairs": sorted(unknown), "missing": sorted(missing)}
+
+
+# ---- 结构数据摘要（用户要求：a/b/c 轴长、α/β/γ 夹角、键长键角、配位、BVS 都要能看）----
+SUMMARY_ITEMS = ("cell", "symmetry", "bonds", "angles", "coordination",
+                 "bvs", "counts")
+
+
+def structure_summary(model):
+    """把结构里"能报出来的数"整理成字典（供界面/导出按需显示）。
+
+    包含：晶胞 a/b/c/α/β/γ、体积、空间群、原子与键数、键长统计、
+    配位数统计、键价和（BVS）统计。缺什么就省略什么，不编。
+    """
+    out = {}
+    cell = model.get("cell")
+    if cell:
+        out["cell"] = {"a": float(cell[0]), "b": float(cell[1]), "c": float(cell[2]),
+                       "alpha": float(cell[3]) if len(cell) > 3 else 90.0,
+                       "beta": float(cell[4]) if len(cell) > 4 else 90.0,
+                       "gamma": float(cell[5]) if len(cell) > 5 else 90.0,
+                       "volume": float(model.get("volume") or 0.0)}
+    out["symmetry"] = {"sg": model.get("sg_name") or "",
+                       "it": model.get("it_number"),
+                       "formula": model.get("formula") or ""}
+    atoms = model.get("atoms") or []
+    bonds = model.get("bonds") or []
+    drawn = [b for b in bonds if not b.get("image")]
+    out["counts"] = {"atoms": len(atoms), "bonds": len(drawn),
+                     "image_bonds": len(bonds) - len(drawn)}
+    if drawn:
+        ds = sorted(float(b["d"]) for b in drawn)
+        out["bonds"] = {"n": len(ds), "min": ds[0], "max": ds[-1],
+                        "mean": sum(ds) / len(ds)}
+    try:
+        coord = coordination(model)
+        # coordination() 返回的是 by_element（不是 summary）——之前写错键名，
+        # 配位这一行永远是空的，界面上也不会报错，只是悄悄少一行。
+        summary = (coord or {}).get("by_element") or {}
+        if summary:
+            out["coordination"] = {k: {"min": v["min"], "max": v["max"], "mean": v["mean"]}
+                                   for k, v in summary.items()}
+    except Exception:      # noqa: BLE001
+        pass
+    try:
+        ba = bond_angles(model)
+        if ba.get("by_element"):
+            out["angles"] = {k: {"min": v["min"], "max": v["max"], "mean": v["mean"]}
+                             for k, v in ba["by_element"].items()}
+    except Exception:      # noqa: BLE001
+        pass
+    try:
+        bv = bond_valence_sum(model)
+        if bv.get("summary"):
+            out["bvs"] = {k: {"mean": v["mean"], "min": v["min"], "max": v["max"]}
+                          for k, v in bv["summary"].items()}
+    except Exception:      # noqa: BLE001
+        pass
+    return out
+
+
+def summary_lines(model, items=None, max_chars=120):
+    """把 structure_summary 变成可以直接画的几行文字。
+
+    items 是要显示哪几项（见 SUMMARY_ITEMS），默认全显示。
+    多行之间用 "\n" 连接，渲染时按行数决定信息带高度。
+    """
+    want = tuple(items) if items else SUMMARY_ITEMS
+    s = structure_summary(model)
+    lines = []
+    if "cell" in want and s.get("cell"):
+        c = s["cell"]
+        lines.append("晶胞  a=%.3f  b=%.3f  c=%.3f Å   α=%.2f  β=%.2f  γ=%.2f°   V=%.2f Å³"
+                     % (c["a"], c["b"], c["c"], c["alpha"], c["beta"], c["gamma"],
+                        c["volume"]))
+    if "symmetry" in want and s.get("symmetry"):
+        sym = s["symmetry"]
+        bits = []
+        if sym.get("sg"):
+            bits.append(sym["sg"])
+        if sym.get("it"):
+            bits.append("IT %s" % sym["it"])
+        if sym.get("formula"):
+            bits.append(sym["formula"])
+        if bits:
+            lines.append("对称性  " + "  ·  ".join(bits))
+    if "counts" in want and s.get("counts"):
+        cnt = s["counts"]
+        lines.append("规模  %d 原子  ·  %d 键（晶胞内）  ·  另有 %d 条跨周期像"
+                     % (cnt["atoms"], cnt["bonds"], cnt["image_bonds"]))
+    if "bonds" in want and s.get("bonds"):
+        b = s["bonds"]
+        lines.append("键长  %.3f ~ %.3f Å（均值 %.3f，n=%d）"
+                     % (b["min"], b["max"], b["mean"], b["n"]))
+    if "angles" in want and s.get("angles"):
+        parts = []
+        for el, v in sorted(s["angles"].items()):
+            if el in ANIONS:
+                continue
+            parts.append("%s %.1f°" % (el, v["mean"]) if abs(v["max"] - v["min"]) < 0.5
+                         else "%s %.0f–%.0f°" % (el, v["min"], v["max"]))
+        if parts:
+            lines.append("键角  " + "  ·  ".join(parts))
+    if "coordination" in want and s.get("coordination"):
+        parts = []
+        for el, v in sorted(s["coordination"].items()):
+            if el in ANIONS:
+                continue        # 阴离子的"配位数"容易被误读成阳离子配位，这里只列阳离子
+            parts.append("%s %g" % (el, v["mean"]) if v["min"] == v["max"]
+                         else "%s %g~%g" % (el, v["min"], v["max"]))
+        lines.append("配位  " + "  ·  ".join(parts))
+    if "bvs" in want and s.get("bvs"):
+        parts = []
+        for el, v in sorted(s["bvs"].items()):
+            parts.append("%s %.2f" % (el, v["mean"]))
+        lines.append("键价和  " + "  ·  ".join(parts))
+    return [ln if len(ln) <= max_chars else ln[:max_chars - 1] + "…" for ln in lines]
+
+
+# ---- 显示控制：隐藏元素 / 周期性复制（用户要求）----
+def filter_elements(model, hide):
+    """去掉指定元素的原子及其键，返回新 model（不改原对象）。"""
+    hide = set(hide or [])
+    if not hide:
+        return model
+    keep = [i for i, a in enumerate(model["atoms"]) if a["element"] not in hide]
+    if len(keep) == len(model["atoms"]):
+        return model
+    remap = {old: new for new, old in enumerate(keep)}
+    atoms = [model["atoms"][i] for i in keep]
+    bonds = []
+    for b in model["bonds"]:
+        if b["i"] in remap and b["j"] in remap:
+            nb = dict(b)
+            nb["i"] = remap[b["i"]]
+            nb["j"] = remap[b["j"]]
+            bonds.append(nb)
+    out = dict(model)
+    out["atoms"] = atoms
+    out["bonds"] = bonds
+    return out
+
+
+def replicate_model(model, rep):
+    """把晶胞沿三个方向复制 rep=(na, nb, nc) 次，用来观察单胞在整体晶体里的环境。
+
+    只复制晶胞内的原子与键（跨周期像的键本来就不画）。
+    """
+    try:
+        ra, rb, rc = [max(1, int(v)) for v in (rep or (1, 1, 1))]
+    except Exception:      # noqa: BLE001
+        return model
+    if (ra, rb, rc) == (1, 1, 1):
+        return model
+    m = model["cell_matrix"]
+    atoms = []
+    index = {}
+    for i in range(ra):
+        for j in range(rb):
+            for k in range(rc):
+                off = tuple(i * m[0][t] + j * m[1][t] + k * m[2][t] for t in range(3))
+                for idx, atom in enumerate(model["atoms"]):
+                    na = dict(atom)
+                    na["cart"] = tuple(atom["cart"][t] + off[t] for t in range(3))
+                    index[(i, j, k, idx)] = len(atoms)
+                    atoms.append(na)
+    bonds = []
+    for i in range(ra):
+        for j in range(rb):
+            for k in range(rc):
+                for b in model["bonds"]:
+                    if b.get("image"):
+                        continue
+                    bonds.append({"i": index[(i, j, k, b["i"])],
+                                  "j": index[(i, j, k, b["j"])],
+                                  "d": b["d"]})
+    out = dict(model)
+    out["atoms"] = atoms
+    out["bonds"] = bonds
+    out["repeat"] = (ra, rb, rc)
+    return out
+
+
+def bond_angles(model, min_angle=0.0):
+    """中心原子的键角统计（∠X–Y–Z），按中心元素汇总。
+
+    对每个有 ≥2 个邻居的原子，取两两邻居的夹角；返回
+    {"by_element": {元素: {n, min, mean, max}}, "per_atom": [...]}。
+    """
+    atoms = model["atoms"]
+    m = model.get("cell_matrix") or ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    nb = {i: [] for i in range(len(atoms))}
+    # 跨周期像的键必须带动平移量：只取 base 坐标会把"邻居"算到别的地方去，
+    # 于是出现 8.8° 这种四面体不可能的角（实测堇青石就撞上了）。
+    for b in model["bonds"]:
+        sh = b.get("shift") or (0, 0, 0)
+        off = tuple(sh[0] * m[0][k] + sh[1] * m[1][k] + sh[2] * m[2][k] for k in range(3))
+        nb[b["i"]].append((b["j"], off))
+        off2 = tuple(-off[k] for k in range(3))
+        nb[b["j"]].append((b["i"], off2))
+
+    def _vec(p, q):
+        return [q[k] - p[k] for k in range(3)]
+
+    def _angle(u, v):
+        nu = math.sqrt(sum(c * c for c in u))
+        nv = math.sqrt(sum(c * c for c in v))
+        if nu < 1e-9 or nv < 1e-9:
+            return None
+        c = sum(u[k] * v[k] for k in range(3)) / (nu * nv)
+        c = max(-1.0, min(1.0, c))
+        return math.degrees(math.acos(c))
+
+    per_atom = []
+    agg = {}
+    for idx, atom in enumerate(atoms):
+        nbrs = nb.get(idx) or []
+        if len(nbrs) < 2:
+            continue
+        pos = atom["cart"]
+
+        def _nbr_pos(item):
+            j, off = item
+            c = atoms[j]["cart"]
+            return (c[0] + off[0], c[1] + off[1], c[2] + off[2])
+
+        vals = []
+        for a in range(len(nbrs)):
+            for b in range(a + 1, len(nbrs)):
+                ang = _angle(_vec(pos, _nbr_pos(nbrs[a])),
+                             _vec(pos, _nbr_pos(nbrs[b])))
+                if ang is not None and ang >= min_angle:
+                    vals.append(ang)
+        if vals:
+            per_atom.append({"index": idx, "element": atom["element"],
+                             "n": len(vals), "min": min(vals),
+                             "max": max(vals), "mean": sum(vals) / len(vals)})
+            agg.setdefault(atom["element"], []).extend(vals)
+    by_el = {}
+    for el, vals in agg.items():
+        by_el[el] = {"n": len(vals), "min": min(vals),
+                     "max": max(vals), "mean": sum(vals) / len(vals)}
+    return {"by_element": by_el, "per_atom": per_atom}
+
+
+def slab_001(model, layers=2, vacuum=10.0):
+    """按 (001) 切出表面 slab：保留最低的 layers 个原子层，上方加真空层。
+
+    **这是 (001) 近似**：只沿 c 方向切，不重建新的二维单胞；对三斜/单斜晶胞，
+    切出来的"层"仍按原晶胞的 fz 分，几何上是原晶胞的一段 + 真空。
+    对正交/四方体系（α=β=γ=90°）是准确的；其它晶系给出的是"沿 c 的切段"，
+    够用来观察层间环境，但不适合做表面能计算。
+    返回新的 model（atoms/bonds 重建，cell 的 c 改为 layers·c + vacuum）。
+    """
+    atoms = model.get("atoms") or []
+    if not atoms:
+        raise ValueError("结构里没有原子")
+    cell = list(model["cell"])
+    try:
+        n_layers = max(1, int(layers))
+        vac = max(0.0, float(vacuum))
+    except Exception:      # noqa: BLE001
+        raise ValueError("layers/vacuum 参数不合法")
+
+    # 按 fz 分出"原子层"（四舍五入到 1e-3，避免浮点把同一层拆成两层）
+    levels = sorted({round(float(a["fz"]) % 1.0, 3) for a in atoms})
+    keep = set(levels[:n_layers])
+    new_atoms = []
+    for a in atoms:
+        if round(float(a["fz"]) % 1.0, 3) in keep:
+            na = dict(a)
+            na["cart"] = tuple(float(v) for v in a["cart"])
+            new_atoms.append(na)
+    if not new_atoms:
+        raise ValueError("没切出任何原子")
+
+    # 新晶胞：c 方向 = layers·c + 真空；a/b 与角度保持不变（(001) 近似的前提）
+    old_c = float(cell[2])
+    new_c = old_c * n_layers + vac
+    new_cell = [float(cell[0]), float(cell[1]), new_c,
+                float(cell[3]), float(cell[4]), float(cell[5])] if len(cell) >= 6 \
+        else [float(cell[0]), float(cell[1]), new_c]
+
+    # 重建晶胞矩阵（正交部分按新 c）
+    m_old = model.get("cell_matrix")
+    if m_old:
+        scale_z = new_c / old_c if old_c else 1.0
+        new_m = (tuple(m_old[0]), tuple(m_old[1]),
+                 tuple(v * scale_z for v in m_old[2]))
+    else:
+        new_m = ((new_cell[0], 0, 0), (0, new_cell[1], 0), (0, 0, new_c))
+
+    # 键：只保留两端都在 slab 里的（跨切面的键会指向被切掉的原子）
+    old_index = {id(a): k for k, a in enumerate(atoms)}
+    idx_map = {}
+    for k, a in enumerate(atoms):
+        if round(float(a["fz"]) % 1.0, 3) in keep:
+            idx_map[k] = len([x for x in idx_map])
+    bonds = []
+    for b in model.get("bonds") or []:
+        if b.get("image"):
+            continue
+        if b["i"] in idx_map and b["j"] in idx_map:
+            nb = dict(b)
+            nb["i"] = idx_map[b["i"]]
+            nb["j"] = idx_map[b["j"]]
+            bonds.append(nb)
+
+    out = dict(model)
+    out["atoms"] = new_atoms
+    out["bonds"] = bonds
+    out["cell"] = new_cell
+    out["cell_matrix"] = new_m
+    try:
+        va, vb, vc = new_m
+        vol = abs(va[0] * (vb[1] * vc[2] - vb[2] * vc[1])
+                  - va[1] * (vb[0] * vc[2] - vb[2] * vc[0])
+                  + va[2] * (vb[0] * vc[1] - vb[1] * vc[0]))
+        out["volume"] = vol
+    except Exception:      # noqa: BLE001
+        pass
+    # 化学计量要按 slab 重新数：否则报告里还是"整块晶体"的组成，
+    # 和图上 28 个原子对不上（实测 CLI 输出里 Al16/Si20 与 4 个 Al 原子并存）。
+    chem = {}
+    for a in new_atoms:
+        chem[a["element"]] = chem.get(a["element"], 0) + 1
+    out["chemistry"] = chem
+    out["slab"] = {"layers": n_layers, "vacuum": vac, "hkl": (0, 0, 1)}
+    return out
+
+
+# ---- 静电能量（C9）：Ewald 求和，电量默认取 BVS 推出来的整数氧化态 ----
+def madelung_energy(model, charges=None, r_cut=10.0, g_cut=2.4):
+    """计算晶体的静电（Madelung）能量。
+
+    charges: {元素: 电量}；不给就按键价和推出来的最近整数氧化态自动取。
+    返回 {"total_eV","per_atom_eV","madelung","charges","skipped"}。
+    madelung 以"最近邻距离 + 单位电荷"为基准，便于和文献值对拍；
+    混合价态体系看 total/per_atom 更有意义。
+    """
+    import ewald as _ew
+
+    atoms = model["atoms"]
+    if not atoms:
+        raise ValueError("结构里没有原子")
+
+    qmap = dict(charges or {})
+    skipped = []
+    if True:      # 用户给的 charges 覆盖默认值，但没提到的元素仍走默认推导
+        # 阴离子必须先给固定电价，否则"只给阳离子正价"会让净电荷永远不为零
+        # （实测堇青石净电荷 +74 e，Ewald 直接没法做）。
+        for el, qv in (("O", -2.0), ("S", -2.0), ("Se", -2.0), ("Te", -2.0),
+                       ("F", -1.0), ("Cl", -1.0), ("Br", -1.0), ("I", -1.0),
+                       ("N", -3.0), ("P", -3.0), ("As", -3.0)):
+            if el not in qmap:      # 用户显式给过就不要覆盖
+                qmap[el] = qv
+        try:
+            bv = bond_valence_sum(model)
+            for el, s in (bv.get("summary") or {}).items():
+                if el not in qmap:
+                    qmap[el] = float(round(s["mean"]))
+                elif abs(float(charges.get(el, 0.0))) < 1e-9:
+                    qmap[el] = float(round(s["mean"]))
+            skipped = list(bv.get("missing") or [])
+        except Exception:      # noqa: BLE001
+            pass
+
+    pts, qs, missing = [], [], set()
+    pts_atoms_idx = []
+    for _k, a in enumerate(atoms):
+        el = a["element"]
+        if el in ANIONS and el not in qmap:
+            continue                      # 阴离子没给电量就先跳过
+        qv = qmap.get(el)
+        if qv is None:
+            missing.add(el)
+            continue
+        if abs(qv) < 1e-9:
+            continue                      # 中性原子不进求和
+        pts.append(tuple(float(v) for v in a["cart"]))
+        qs.append(float(qv))
+        pts_atoms_idx.append(_k)
+    if not pts:
+        raise ValueError("没有带非零电量的原子（请显式给 charges）")
+    total_q = sum(qs)
+    balance = None
+    if abs(total_q) > 1e-6:
+        # BVS 取整得到的电价不保证电中性（混占位结构尤其明显）。这里按"最常用的做法"
+        # 把残差摊到氧上，并把调整量原样报出去——不报就等于偷偷改了电荷。
+        n_o = sum(1 for a in atoms if a["element"] == "O")
+        if n_o:
+            old_o = qmap.get("O")
+            new_o = (old_o * n_o - total_q) / float(n_o)
+            qmap["O"] = new_o
+            qs = [new_o if atoms[idx]["element"] == "O" else qs[k]
+                  for k, idx in enumerate(pts_atoms_idx)]
+            total_q = sum(qs)
+            balance = {"element": "O", "from": old_o, "to": new_o}
+        if abs(total_q) > 1e-6:
+            _miss = sorted(set(a["element"] for a in atoms) - set(qmap))
+            _hint = ("；没有电量的元素：%s" % "、".join(_miss)) if _miss else ""
+            raise ValueError("晶胞净电荷不为零（%+.2f e），无法做周期静电求和%s"
+                             % (total_q, _hint))
+
+    res = _ew.ewald_energy(pts, qs, model["cell"], r_cut=r_cut, g_cut=g_cut)
+
+    # 最近邻距离（用已有键长，没有键就退回最小两点距离）
+    ds = sorted(float(b["d"]) for b in (model.get("bonds") or []) if not b.get("image"))
+    r_nn = ds[0] if ds else None
+    mad = None
+    if r_nn:
+        # 定义：E_pair = -M·KE/r0，而 per_atom 是"每离子"，所以这里要乘 2。
+        # 第一版漏了这个 2，NaCl 算出 0.8738（正好是 1.7476 的一半）。
+        mad = -res["per_atom"] * 2.0 * r_nn / _ew.KE
+    out = {"total_eV": res["total"], "per_atom_eV": res["per_atom"],
+           "balanced": balance,
+           "madelung": mad, "r_nn": r_nn, "charges": qmap,
+           "missing": sorted(missing), "n_atoms": len(pts),
+           "real_eV": res["real"], "recip_eV": res["recip"],
+           "self_eV": res["self"]}
+    return out

@@ -32,7 +32,7 @@
 预处理（可叠加，默认只作用于出图与峰识别）：
     --despike                          尖峰 / 宇宙射线去除
     --despike-thresh 10 --despike-window 5
-    --baseline iterpoly|rolling_ball|rolling|poly2|linear|asls
+    --baseline iterpoly|rolling_ball|rolling|poly2|linear|asls|snip
     --baseline-degree 5 --baseline-iters 20 --baseline-window 60
     --smooth 9 --normalize max --calib 520.6,520.7
     --mineral Zircon                   峰位归属参考（峰表/报告多一列“归属”）
@@ -124,6 +124,18 @@ try:
 except Exception:      # noqa: BLE001
     structurelib = None
 
+# 报告模板（G4）。缺了只是不能出 HTML 报告。
+try:
+    import report
+except Exception:      # noqa: BLE001
+    report = None
+
+# 审计与流水线重放（G1/G3）。缺了只是没有 --audit / --replay。
+try:
+    import audit
+except Exception:      # noqa: BLE001
+    audit = None
+
 # 结构数据库客户端（COD / AMCSD / RRUFF 检索与 CIF 下载）。缺了只是不能在线取结构。
 try:
     import structure_db
@@ -135,6 +147,24 @@ try:
     import speclib
 except Exception:      # noqa: BLE001
     speclib = None
+
+# XRD 峰形与尺寸（仪器展宽 / Scherrer / W–H）。缺了只是没有这几项。
+try:
+    import xrdlib
+except Exception:      # noqa: BLE001
+    xrdlib = None
+
+# 矢量导出（SVG）。缺了只是不能存 SVG。
+try:
+    import svgkit
+except Exception:      # noqa: BLE001
+    svgkit = None
+
+# 红外换算（ATR / Kubelka–Munk / 单位互换）。缺了只是没有这几项。
+try:
+    import irlib
+except Exception:      # noqa: BLE001
+    irlib = None
 
 try:
     from openpyxl import Workbook
@@ -191,6 +221,10 @@ _PLOT_DEFAULT = {
     "baseline_window": 60.0,
     "baseline_degree": 5,
     "baseline_iters": 20,
+    "ir_correct": "none",
+    "title_text": "",
+    "x_label": "",
+    "y_label": "",
     "derivative": 0,
     "normalize": "none",
     "calib_pairs": None,
@@ -1063,6 +1097,13 @@ def _process_signal(ys, plot=None, xs=None):
     elif mode == "rolling_ball" and step:
         win = max(3, int(round(abs(float(p["baseline_window"])) / step)))
         out = [v - b for v, b in zip(out, _baseline_rolling_ball(out, win))]
+    elif mode == "snip":
+        # SNIP：XRD 经典削峰背景（适合"峰很多、背景缓慢"的谱）
+        try:
+            import xrdlib as _xd
+            out = [v - b for v, b in zip(out, _xd.snip_background(out))]
+        except Exception:      # noqa: BLE001
+            pass
     elif mode == "asls":
         # 非对称最小二乘：保峰基线（拉曼/荧光的常用首选）
         try:
@@ -1071,6 +1112,18 @@ def _process_signal(ys, plot=None, xs=None):
             asym = float(p.get("baseline_asls_p") or 0.01)
             out = [v - b for v, b in zip(out, _sp.asls_baseline(out, lam=lam, p=asym))]
         except Exception:      # noqa: BLE001 - 模块缺失时退回不动
+            pass
+
+    # 红外物理换算（B11）：ATR 按穿透深度拉平；K–M 把漫反射转成吸收函数。
+    # 放在平滑之前：先做物理换算，再做数值平滑，顺序反了会把校正系数也一起磨平。
+    ir_mode = str(p.get("ir_correct") or "none").lower()
+    if ir_mode in ("atr", "km") and irlib is not None:
+        try:
+            if ir_mode == "atr" and xs:
+                out, _ref = irlib.atr_correct(xs, out)
+            elif ir_mode == "km":
+                out = irlib.kubelka_munk(out)
+        except Exception:      # noqa: BLE001
             pass
 
     w = int(p["smooth_window"] or 1)
@@ -1552,8 +1605,10 @@ def find_input_files(paths):
     避免它们被当成光谱再次参与分析。
     """
     exts = (".jws", ".csv", ".spc", ".jdx")
+    # 显式选中的 .cif/.amc 也收进来（结构文件和光谱放在同一个列表里管，
+    # 用户不用为"看结构"再走另一套入口）；但文件夹递归时不收，免得污染批处理。
     direct_exts = (".jws", ".csv", ".spc", ".jdx", ".txt", ".dat", ".asc", ".xy",
-                   ".xlsx", ".xlsm")
+                   ".xlsx", ".xlsm", ".cif", ".amc")
     result = []
     for p in paths:
         p = os.path.abspath(p)
@@ -6874,6 +6929,9 @@ def _print_usage():
             "    jws2csv.py --struct-fetch cod:9005251   下载并入库一条结构",
             "    jws2csv.py --fit-peaks 谱.csv --fit-range 600,700   多峰拟合（带误差）",
             "    jws2csv.py --calcurve 标定.csv --quant-y 1.23   标定曲线与定量反推",
+            "    jws2csv.py --xrd-peaks 峰表.csv [--xrd-instrument 标准样.csv]   晶粒尺寸与应变",
+            "    jws2csv.py --xrd-qpa 定量表.csv    RIR 相含量；--xrd-crystallinity 谱.csv   结晶度",
+            "    jws2csv.py --xrd-series 目录 --series-peak 26.6   原位序列：峰位/半宽随温度",
             "    jws2csv.py --mineral-search 名称     查内置矿物特征峰表",
             "    jws2csv.py --manual [路径]           打印 / 导出说明书",
             "    jws2csv.py --lang en|zh              切换界面语言",
@@ -6883,6 +6941,88 @@ def _print_usage():
 
 
 def _cli(args):
+    """命令行入口：带 --audit 时在结束后写一份 JSON 侧车（G3）。"""
+    _audit_out = None
+    _report_out = None
+    _report_style = "journal"
+    _report_title = ""
+    _clean = []
+    _skip_next = False
+    _i = 0
+    while _i < len(args):
+        _a = args[_i]
+        if _skip_next:
+            _skip_next = False
+            _i += 1
+            continue
+        if _a in ("--audit", "--审计") and _i + 1 < len(args):
+            _audit_out = args[_i + 1]
+            _skip_next = True
+        elif _a in ("--report", "--报告") and _i + 1 < len(args):
+            _report_out = args[_i + 1]
+            _skip_next = True
+        elif _a in ("--report-style", "--报告模板") and _i + 1 < len(args):
+            _report_style = args[_i + 1]
+            _skip_next = True
+        elif _a in ("--report-title", "--报告标题") and _i + 1 < len(args):
+            _report_title = args[_i + 1]
+            _skip_next = True
+        else:
+            _clean.append(_a)
+        _i += 1
+    # 只给 --report 不给 --audit 时，侧车落到临时文件（报告必须有溯源）
+    if _report_out and not _audit_out:
+        _audit_out = os.path.splitext(_report_out)[0] + ".audit.json"
+    # 没有 --audit：原样走
+    if not _audit_out:
+        return _cli_core(args)
+
+    _files_before = set(os.listdir(".")) if os.path.isdir(".") else set()
+    import time as _time
+    _t_start = _time.time()
+    rc = _cli_core(list(_clean))
+    try:
+        # 输出 = 运行开始后新写/改写的文件（按 mtime 判断，比"目录里多了什么"可靠）
+        _after = set(os.listdir(".")) if os.path.isdir(".") else set()
+        _outputs = []
+        for _name in sorted(_after):
+            _fp = os.path.join(".", _name)
+            if not os.path.isfile(_fp):
+                continue
+            if os.path.splitext(_name)[1].lower() not in (
+                    ".csv", ".png", ".svg", ".xlsx", ".txt", ".json"):
+                continue
+            if os.path.abspath(_fp) == os.path.abspath(str(_audit_out)):
+                continue            # 侧车自己不算输出
+            try:
+                # 不留容差：留 1 秒会把上一轮刚写的报告也算进本轮输出
+                if os.path.getmtime(_fp) >= _t_start:
+                    _outputs.append(_fp)
+            except OSError:
+                pass
+        # 输入 = 命令行里"存在的文件"，但要排掉本次运行刚写出来的（否则输出会被记成输入）
+        _out_names = {os.path.abspath(p) for p in _outputs}
+        _inputs = [a for a in _clean
+                   if not str(a).startswith("-") and os.path.isfile(str(a))
+                   and os.path.abspath(str(a)) not in _out_names]
+        entry = audit.build_entry(_clean, inputs=_inputs, outputs=_outputs,
+                                  tool_version=_MANUAL_VERSION)
+        audit.write(_audit_out, entry)
+        print(T("审计侧车已写入：%s") % _audit_out)
+        # 同一份侧车直接出报告：报告里的数字必须来自这里，不能手填
+        if _report_out and report is not None:
+            try:
+                report.write(_report_out, entry, style=_report_style,
+                             title=str(_report_title or ""))
+                print(T("报告已生成：%s（%s 模板）") % (_report_out, _report_style))
+            except Exception as exc:      # noqa: BLE001
+                print(T("生成报告失败：%s") % exc)
+    except Exception as exc:      # noqa: BLE001
+        print(T("写审计侧车失败：%s") % exc)
+    return rc
+
+
+def _cli_core(args):
     # 界面语言：--lang en|zh 优先；否则按用户设置 / 系统界面语言
     _lang_pick = None
     for _i, _a in enumerate(args):
@@ -6893,6 +7033,43 @@ def _cli(args):
         set_ui_lang(_lang_pick, persist=True, apply_now=False)
     else:
         set_ui_lang(detect_ui_lang(), persist=False, apply_now=False)
+    # ---- G1/G3：流水线重放与审计 ----
+    # --replay 侧车.json：按记录的命令行重跑一遍，再比对输出哈希
+    _replay_path = None
+    _audit_path = None
+    for _i, _a in enumerate(args):
+        if _a in ("--replay", "--重放") and _i + 1 < len(args):
+            _replay_path = args[_i + 1]
+            break
+        if _a in ("--audit", "--审计") and _i + 1 < len(args):
+            _audit_path = args[_i + 1]
+            break
+    if _replay_path:
+        if audit is None:
+            print(T("没有 audit.py，无法重放。"))
+            return 1
+        try:
+            before = audit.load(_replay_path)
+        except Exception as exc:      # noqa: BLE001
+            print(T("读不了侧车：%s") % exc)
+            return 1
+        print(T("重放：%s") % " ".join(before.get("argv") or []))
+        rc = _cli(list(before.get("argv") or []))
+        if rc != 0:
+            print(T("重放失败：原命令返回 %s") % rc)
+            return rc
+        after = audit.build_entry(before.get("argv") or [],
+                                  outputs=[e["path"] for e in before.get("outputs") or []],
+                                  tool_version=_MANUAL_VERSION)
+        cmp = audit.compare(before, after)
+        if cmp["same"]:
+            print(T("重放结果逐位相同（%d 个输出文件）") % cmp["files"])
+            return 0
+        print(T("重放结果有差异："))
+        for item in cmp["diffs"]:
+            print("  · %s  %s" % (item.get("file"), item.get("why")))
+        return 2
+
     if any(a in ("-h", "--help", "/?") for a in args):
         return _print_usage()
     formats = set()
@@ -6939,6 +7116,22 @@ def _cli(args):
     fit_max_arg = None
     calcurve_arg = None
     quant_y_arg = None
+    bvs_arg = False
+    slab_arg = False
+    mad_arg = False
+    charges_arg = None
+    slab_layers_arg = None
+    slab_vac_arg = None
+    xrdpeaks_arg = None
+    xrdseries_arg = None
+    series_peak_arg = None
+    series_win_arg = None
+    xrdqpa_arg = None
+    xrdcry_arg = None
+    xrdcry_range = None
+    xrdinst_arg = None
+    xrdwl_arg = None
+    xrdk_arg = None
     xrd_arg = None
     xrd_png_arg = None
     xrd_range_arg = None
@@ -7060,6 +7253,64 @@ def _cli(args):
         elif low in ("--fit-max",):
             if i + 1 < len(args) and not args[i + 1].startswith("-"):
                 fit_max_arg = args[i + 1]
+                i += 1
+        elif low in ("--xrd-peaks", "--xrd-size"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrdpeaks_arg = args[i + 1]
+                i += 1
+        elif low == "--bvs":
+            bvs_arg = True
+        elif low == "--madelung":
+            mad_arg = True
+        elif low in ("--charges", "--oxidation"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                charges_arg = args[i + 1]
+                i += 1
+        elif low == "--slab":
+            slab_arg = True
+        elif low == "--slab-layers":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                slab_layers_arg = args[i + 1]
+                i += 1
+        elif low == "--slab-vacuum":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                slab_vac_arg = args[i + 1]
+                i += 1
+        elif low in ("--xrd-series", "--xrd-insitu"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrdseries_arg = args[i + 1]
+                i += 1
+        elif low in ("--series-peak",):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                series_peak_arg = args[i + 1]
+                i += 1
+        elif low in ("--series-window",):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                series_win_arg = args[i + 1]
+                i += 1
+        elif low in ("--xrd-qpa", "--qpa"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrdqpa_arg = args[i + 1]
+                i += 1
+        elif low in ("--xrd-crystallinity", "--xrd-cryst"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrdcry_arg = args[i + 1]
+                i += 1
+        elif low == "--xrd-cryst-range":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrdcry_range = args[i + 1]
+                i += 1
+        elif low in ("--xrd-instrument", "--xrd-std"):
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrdinst_arg = args[i + 1]
+                i += 1
+        elif low == "--wavelength":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrdwl_arg = args[i + 1]
+                i += 1
+        elif low == "--xrd-k":
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                xrdk_arg = args[i + 1]
                 i += 1
         elif low in ("--calcurve", "--cal-curve"):   # 注意：--calib 已被波长校准占用
             if i + 1 < len(args) and not args[i + 1].startswith("-"):
@@ -7787,6 +8038,185 @@ def _cli(args):
             print(T("（检测到 Windows 系统代理：%s，已自动使用）") % sys_px)
         print(T("提示：跨境高丢包链路下并发数几乎决定速度；有代理 / VPN 时走代理通常更快。"))
         return 0
+    if xrdseries_arg is not None:
+        if xrdlib is None:
+            print(T("XRD 模块缺失（xrdlib.py 没找到）。"))
+            return 1
+        if not series_peak_arg:
+            print(T("原位序列要给一个跟踪峰位：--series-peak 26.6"))
+            return 1
+        target = float(series_peak_arg)
+        win = float(series_win_arg or 1.5)
+        try:
+            paths = find_input_files([xrdseries_arg])
+        except Exception as exc:      # noqa: BLE001
+            print(T("找序列文件失败：%s") % exc)
+            return 1
+        if not paths:
+            print(T("目录里没有谱文件：%s") % xrdseries_arg)
+            return 1
+
+        def _sort_key(p):
+            nums = re.findall(r"-?\d+(?:\.\d+)?", os.path.basename(p))
+            return (float(nums[-1]) if nums else 0.0, p)
+
+        paths.sort(key=_sort_key)
+        frames = []
+        for p in paths:
+            try:
+                _l5, ser5 = read_any_series(p)
+                fx = list(ser5[0][1])
+                fy = list(ser5[0][2])
+            except Exception:      # noqa: BLE001
+                continue
+            nums = re.findall(r"-?\d+(?:\.\d+)?", os.path.basename(p))
+            label = float(nums[-1]) if nums else float(len(frames))
+            frames.append((label, fx, fy))
+        if not frames:
+            print(T("一个谱也没读进来"))
+            return 1
+        rows = xrdlib.sequence_track(frames, target, window=win)
+        print(T("原位序列：%d 帧   跟踪峰 %.2f° ±%.2f°") % (len(rows), target, win))
+        print("  %-8s %10s %10s %10s" % (T("序列"), T("峰位"), T("半高宽"), "R²"))
+        good = []
+        for r in rows:
+            if "error" in r:
+                print("  %-8.0f %s" % (r["label"], r["error"][:40]))
+                continue
+            good.append(r)
+            print("  %-8.0f %8.3f±%.3f %7.3f±%.3f %10.4f"
+                  % (r["label"], r["center"], r["center_err"], r["fwhm"],
+                     r["fwhm_err"], r["r2"]))
+        if len(good) >= 2:
+            print(T("  峰位从 %.3f 变到 %.3f（Δ=%.3f°）")
+                  % (good[0]["center"], good[-1]["center"],
+                     good[-1]["center"] - good[0]["center"]))
+            print(T("  半高宽从 %.3f 变到 %.3f")
+                  % (good[0]["fwhm"], good[-1]["fwhm"]))
+        out_csv = os.path.join(results_dir(), "原位序列_跟踪表.csv")
+        try:
+            with open(out_csv, "w", encoding="utf-8-sig", newline="") as fh:
+                fh.write("序列,峰位,峰位误差,半高宽,半高宽误差,峰高,R2\n")
+                for r in good:
+                    fh.write("%.1f,%.4f,%.4f,%.4f,%.4f,%.2f,%.5f\n"
+                             % (r["label"], r["center"], r["center_err"], r["fwhm"],
+                                r["fwhm_err"], r["height"], r["r2"]))
+            print(T("跟踪表已保存：%s") % out_csv)
+        except OSError as exc:
+            print(T("写跟踪表失败：%s") % exc)
+        return 0
+    if xrdqpa_arg is not None:
+        if xrdlib is None:
+            print(T("XRD 模块缺失（xrdlib.py 没找到）。"))
+            return 1
+        try:
+            rows = []
+            with open(xrdqpa_arg, "r", encoding="utf-8-sig", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = [x.strip() for x in line.replace(";", ",").split(",")]
+                    if len(parts) < 3:
+                        continue
+                    try:
+                        inten = float(parts[1])
+                        rir = float(parts[2])
+                    except ValueError:
+                        continue            # 表头行
+                    item = {"name": parts[0], "intensity": inten, "rir": rir}
+                    if len(parts) >= 4:
+                        try:
+                            item["err"] = float(parts[3])
+                        except ValueError:
+                            pass
+                    rows.append(item)
+            if not rows:
+                print(T("定量表里没有有效行（需要：相名, 强度, RIR[, 强度误差]）"))
+                return 1
+            res = xrdlib.qpa_rir(rows)
+        except Exception as exc:      # noqa: BLE001
+            print(T("RIR 定量失败：%s") % exc)
+            return 1
+        print(T("RIR 定量相分析（%d 相）") % len(res))
+        print("  %-16s %10s %10s" % (T("相"), T("质量分数"), T("误差")))
+        for r in sorted(res, key=lambda x: -x["fraction"]):
+            print("  %-16s %9.2f%% %9.2f%%"
+                  % (r["name"][:16], 100 * r["fraction"], 100 * r["err"]))
+        print(T("  合计 %.2f%%") % (100 * sum(r["fraction"] for r in res)))
+        return 0
+    if xrdcry_arg is not None:
+        if xrdlib is None:
+            print(T("XRD 模块缺失（xrdlib.py 没找到）。"))
+            return 1
+        try:
+            _l4, ser4 = read_any_series(xrdcry_arg)
+            cx = list(ser4[0][1])
+            cy = list(ser4[0][2])
+        except Exception as exc:      # noqa: BLE001
+            print(T("读谱失败：%s") % exc)
+            return 1
+        lo = hi = None
+        if xrdcry_range:
+            parts = [p.strip() for p in str(xrdcry_range).split(",") if p.strip()]
+            if len(parts) == 2:
+                lo, hi = float(parts[0]), float(parts[1])
+        try:
+            cr = xrdlib.crystallinity(cx, cy, lo=lo, hi=hi)
+        except Exception as exc:      # noqa: BLE001
+            print(T("结晶度计算失败：%s") % exc)
+            return 1
+        print(T("结晶度：%.1f%%   晶相面积 %.1f   非晶面积 %.1f   晶峰 %d 个")
+              % (100 * cr["fraction"], cr["crystalline"], cr["amorphous"],
+                 len(cr["peaks"])))
+        return 0
+    if xrdpeaks_arg is not None:
+        if xrdlib is None:
+            print(T("XRD 模块缺失（xrdlib.py 没找到）。"))
+            return 1
+        lam = float(xrdwl_arg or 1.5406)
+        kk = float(xrdk_arg or 0.9)
+        try:
+            _lab, ser = read_any_series(xrdpeaks_arg)
+            pk_t = list(ser[0][1])
+            pk_f = list(ser[0][2])
+            peaks = [(float(pk_t[i]), float(pk_f[i])) for i in range(min(len(pk_t), len(pk_f)))]
+        except Exception as exc:      # noqa: BLE001
+            print(T("读峰表失败：%s") % exc)
+            return 1
+        if len(peaks) < 2:
+            print(T("峰表至少要有 2 行（2θ, 半高宽）"))
+            return 1
+        inst = None
+        if xrdinst_arg:
+            try:
+                _l2, ser2 = read_any_series(xrdinst_arg)
+                st = list(ser2[0][1])
+                sf = list(ser2[0][2])
+                std = [(float(st[i]), float(sf[i])) for i in range(min(len(st), len(sf)))]
+                inst = xrdlib.fit_instrument(std)
+                print(T("仪器展宽标定（%d 个标准峰）：U=%.5f V=%.5f W=%.5f  R²=%.5f")
+                      % (len(std), inst["u"], inst["v"], inst["w"], inst["r2"]))
+            except Exception as exc:      # noqa: BLE001
+                print(T("标准样标定失败：%s") % exc)
+                return 1
+        print(T("  2θ        观测FWHM   仪器     校正后   表观D(nm)"))
+        corr = []
+        for tth, fw in peaks:
+            b_inst = xrdlib.caglioti_fwhm(tth, inst["u"], inst["v"], inst["w"]) if inst else 0.0
+            b_sample = xrdlib.correct_instrument(fw, b_inst) if inst else fw
+            d = xrdlib.scherrer_size_nm(b_sample, tth, lam, kk)
+            corr.append((tth, b_sample))
+            print("  %7.2f  %8.4f  %7.4f  %8.4f  %7.1f"
+                  % (tth, fw, b_inst, b_sample, d))
+        print(T("  （逐峰的 D 含应变贡献，所以随角度变小；晶粒尺寸以 W–H 结果为准）"))
+        try:
+            wh = xrdlib.williamson_hall(corr, lam, kk)
+            print(T("Williamson–Hall：尺寸 %.1f nm   微应变 %.5f   R² = %.4f")
+                  % (wh["size_nm"], wh["strain"], wh["r2"]))
+        except Exception as exc:      # noqa: BLE001
+            print(T("W–H 拟合失败：%s") % exc)
+        return 0
     if calcurve_arg is not None:
         if speclib is None:
             print(T("谱算法模块缺失（speclib.py 没找到）。"))
@@ -7924,8 +8354,25 @@ def _cli(args):
                 if len(parts) == 2:
                     lo, hi = float(parts[0]), float(parts[1])
             wl = float(xrd_wl_arg) if xrd_wl_arg else structurelib.CUKA
+            # 给了标准样就用它标定出来的 Caglioti 峰形：峰宽随角度变，
+            # 比所有反射共用 0.12° 更接近真实衍射图。
+            cag = None
+            if xrdinst_arg and xrdlib is not None:
+                try:
+                    _l3, ser3 = read_any_series(xrdinst_arg)
+                    _t3 = list(ser3[0][1])
+                    _f3 = list(ser3[0][2])
+                    std3 = [(float(_t3[i]), float(_f3[i]))
+                            for i in range(min(len(_t3), len(_f3)))]
+                    fi = xrdlib.fit_instrument(std3)
+                    cag = (fi["u"], fi["v"], fi["w"])
+                    print(T("用标准样峰形：U=%.5f V=%.5f W=%.5f（R²=%.4f）")
+                          % (fi["u"], fi["v"], fi["w"], fi["r2"]))
+                except Exception as exc:      # noqa: BLE001
+                    print(T("标准样峰形不可用，回退到固定 0.12°：%s") % exc)
             pattern = structurelib.powder_pattern(model_x, wavelength=wl,
-                                                  two_theta=(lo, hi), fwhm=0.12)
+                                                  two_theta=(lo, hi), fwhm=0.12,
+                                                  caglioti=cag)
             out_x = xrd_png_arg or os.path.join(
                 results_dir(), "%s_模拟XRD.png" % os.path.splitext(
                     os.path.basename(xrd_arg))[0])
@@ -8009,6 +8456,18 @@ def _cli(args):
         try:
             st_c = structurelib.parse_structure(structure_arg)
             model_c = structurelib.build_model(st_c)
+            if slab_arg:
+                try:
+                    model_c = structurelib.slab_001(
+                        model_c,
+                        layers=int(slab_layers_arg or 2),
+                        vacuum=float(slab_vac_arg or 12.0))
+                    print(T("已切 slab（001）：%d 层，真空 %.1f Å，c=%.2f Å")
+                          % (model_c["slab"]["layers"], model_c["slab"]["vacuum"],
+                             model_c["cell"][2]))
+                except Exception as exc:      # noqa: BLE001
+                    print(T("切 slab 失败：%s") % exc)
+                    return 1
             out_c = structure_png_arg or os.path.join(
                 results_dir(), "%s_结构.png" % os.path.splitext(
                     os.path.basename(structure_arg))[0])
@@ -8028,6 +8487,54 @@ def _cli(args):
                  model_c["volume"]))
         print(T("化学计量：") + chem)
         print(T("结构图已保存：%s") % out_c)
+        if mad_arg:
+            try:
+                _q = None
+                if charges_arg:
+                    _q = {}
+                    for _kv in str(charges_arg).replace("，", ",").split(","):
+                        if "=" in _kv or ":" in _kv:
+                            _k, _v = _kv.replace(":", "=").split("=", 1)
+                            _q[_k.strip()] = float(_v)
+                _mad = structurelib.madelung_energy(model_c, charges=_q)
+                print("")
+                print(T("静电（Madelung）能量：每原子 %.3f eV，总计 %.2f eV")
+                      % (_mad["per_atom_eV"], _mad["total_eV"]))
+                if _mad.get("madelung") and _mad.get("r_nn"):
+                    print(T("  Madelung 常数（按最近邻 %.3f Å、单位电荷）：%.4f")
+                          % (_mad["r_nn"], _mad["madelung"]))
+                print(T("  电荷：%s")
+                      % "  ".join("%s%+d" % (k, int(v)) if abs(v - int(v)) < 1e-6
+                                  else "%s%+.2f" % (k, v)
+                                  for k, v in sorted(_mad["charges"].items())))
+                if _mad.get("missing"):
+                    print(T("  缺电量的元素（已跳过）：%s") % "、".join(_mad["missing"]))
+            except Exception as exc:      # noqa: BLE001
+                print("")
+                print(T("静电能量没算成：%s") % exc)
+                print(T("  提示：可以用 --charges Si=4,Al=3,Mg=2,O=-2 显式指定氧化态"))
+        if bvs_arg:
+            try:
+                bv = structurelib.bond_valence_sum(model_c)
+            except Exception as exc:      # noqa: BLE001
+                print(T("键价和计算失败：%s") % exc)
+                return 0
+            print("")
+            print(T("键价和（BVS）：Σ exp((R0−d)/0.37)"))
+            print("  %-6s %5s %10s %10s %10s" % (T("元素"), "n", T("均值"),
+                                                  T("最小"), T("最大")))
+            for el, s in sorted(bv["summary"].items()):
+                print("  %-6s %5d %10.3f %10.3f %10.3f"
+                      % (el, s["n"], s["mean"], s["min"], s["max"]))
+            bad = [r for r in bv["rows"] if abs(r["deviation"]) > 0.35]
+            if bad:
+                print(T("  偏离最近整数超过 0.35 的原子：%d 个（可能混占位或 CIF 有问题）")
+                      % len(bad))
+            if bv["missing"]:
+                print(T("  缺 R0 参数（未参与计算）：%s") % "、".join(bv["missing"]))
+            if bv["unknown_pairs"]:
+                print(T("  非氧阴离子（未参与计算）：%s")
+                      % "、".join("%s-%s" % p for p in bv["unknown_pairs"]))
         return 0
     if bdf_arg is not None:
         if structurelib is None:
@@ -8732,12 +9239,16 @@ def remember_recent(paths):
 def _file_row_detail(path):
     """文件表三列的显示内容：类型 / 大小 / 状态（状态先留空，转换时再填）。"""
     ext = os.path.splitext(str(path))[1].lower().lstrip(".")
+    if ext in ("cif", "amc"):
+        kind = "结构"
+    else:
+        kind = ext.upper() or "-"
     try:
         size = os.path.getsize(str(path))
         text = format_mb(size) if size >= 1024 else "%d B" % size
     except OSError:
         text = "-"
-    return ext.upper() or "-", text, ""
+    return kind, text, ""
 
 
 def _check_indicator_images(accent="#1a5fb4"):
@@ -9059,6 +9570,7 @@ def _run_gui():
                            command=self.open_batch)
             fm.add_command(label="导出分析报告（选中文件）…", command=self.tool_report)
             fm.add_separator()
+            fm.add_command(label="打开 CIF 文件…", command=self.pick_structure_file)
             fm.add_command(label="晶体结构视图（CIF）…", command=self.open_structure)
             fm.add_command(label="结构库在线检索（COD / AMCSD / RRUFF）…",
                            command=self.open_struct_search)
@@ -9345,6 +9857,9 @@ def _run_gui():
 
             struct_tab = ttk.Frame(nb)
             nb.add(struct_tab, text=T("结构"))
+            self._tab_button(struct_tab, T("打开 CIF 文件…"),
+                             T("先选文件再看三维结构（记住上次打开的位置）"),
+                             self.pick_structure_file)
             self._tab_button(struct_tab, T("晶体结构视图（CIF）…"),
                              T("旋转缩放、量键长、导出三视图"),
                              self.open_structure)
@@ -9359,6 +9874,8 @@ def _run_gui():
             nb.add(tools_tab, text=T("分析"))
             for label, desc, cmd in (
                     (T("分峰与不确定度…"), T("框选谱段，拟合成多个峰，每个参数带 ±"), self.open_peak_fit),
+                    (T("拼版导出（A/B/C）…"),
+                     T("把选中的几张谱排成多面板，一张 SVG 出稿"), self.export_panel_grid),
                     (T("定量（标定曲线）…"),
                      T("用一组已知浓度的标准样建曲线，再反推未知样的浓度"), self.open_quantify),
                     (T("峰拟合（选中文件）"), T("高斯 / 洛伦兹 / 伪 Voigt，含 R²"), self.tool_fit),
@@ -9750,6 +10267,7 @@ def _run_gui():
             self.tree.configure(yscrollcommand=sb.set)
             self.listbox = _FileListAdapter(self.tree, detail=_file_row_detail)
             self.listbox.bind("<<ListboxSelect>>", self._on_select)
+            self.tree.bind("<Double-1>", self._on_row_double)
             self.tree.pack(side="left", fill="both", expand=True)
             sb.pack(side="left", fill="y")
             self.tree.bind("<Button-3>", self._on_tree_menu)
@@ -9762,6 +10280,12 @@ def _run_gui():
             ttk.Button(btns, text="清空列表", command=self.clear_files).pack(fill="x", pady=2)
             ttk.Separator(btns, orient="horizontal").pack(fill="x", pady=6)
             ttk.Button(btns, text="使用说明", command=self.open_manual).pack(fill="x", pady=2)
+            # 导出尺寸（mm）：默认 171 mm ≈ 期刊双栏，单栏用 83
+            self._last_cif = None
+            self._last_cif_dir = None
+            self._svg_preset = "双栏"
+            self._svg_width_mm = 171.0
+            self._svg_height_mm = 120.0
             self._log_open = tk.BooleanVar(value=True)
             logf = ttk.LabelFrame(root, text=T("④ 运行日志"))
             # 默认收起（见 _log_open），点标题展开
@@ -9889,6 +10413,8 @@ def _run_gui():
             self.canvas.pack(fill="both", expand=True, padx=8, pady=(4, 2))
             ttk.Button(viewbar, text=T("适应窗口"), style="Tool.TButton",
                        command=self.reset_zoom).pack(side="left")
+            ttk.Button(viewbar, text=T("保存为 SVG"),
+                       command=self.save_preview_svg).pack(side="left", padx=(6, 0))
             ttk.Button(viewbar, text=T("保存为 PNG"), style="Tool.TButton",
                        command=self.save_preview_png).pack(side="left", padx=6)
             ttk.Label(viewbar, text=T("滚轮缩放 · Shift+滚轮纵轴 · 中键拖动平移 · Ctrl+0 复位"),
@@ -10171,7 +10697,11 @@ def _run_gui():
             base_labels = {"none": "无", "linear": "线性（端点连线）",
                            "poly2": "多项式（2阶）", "iterpoly": "迭代多项式（推荐）",
                            "rolling": "滚动最小值", "rolling_ball": "滚动球",
-                           "asls": "非对称最小二乘（保峰）"}
+                           "asls": "非对称最小二乘（保峰）",
+                           "snip": "SNIP（XRD 削峰背景）"}
+            ir_labels = {"none": "不做", "atr": "ATR 校正（穿透深度）",
+                         "km": "Kubelka–Munk（漫反射）"}
+            add_combo(proc, "红外换算：", "ir_correct", 3, ir_labels, "none")
             bvar, binv = add_combo(proc, "基线校正：", "baseline", 3, base_labels, "none")
             add_entry(proc, "基线窗口(cm-1)：", "baseline_window", 4,
                       hint="滚动最小值 / 滚动球用")
@@ -10334,8 +10864,9 @@ def _run_gui():
         def add_files(self):
             paths = filedialog.askopenfilenames(
                 title=T("选择光谱文件（.jws / .csv / .spc / .jdx / .txt / .xlsx）"),
-                filetypes=[("光谱文件",
-                            "*.jws *.csv *.spc *.jdx *.dx *.txt *.dat *.asc *.xy *.xlsx"),
+                filetypes=[("光谱 / 结构文件",
+                            "*.jws *.csv *.spc *.jdx *.dx *.txt *.dat *.asc *.xy *.xlsx "
+                            "*.cif *.amc"),
                            (T("JASCO 光谱(*.jws)"), "*.jws"),
                            ("CSV(*.csv)", "*.csv"),
                            (T("SPC 光谱(*.spc)"), "*.spc"),
@@ -10478,6 +11009,20 @@ def _run_gui():
             finally:
                 m.grab_release()
 
+        def _on_row_double(self, _event=None):
+            """双击：结构文件直接开三维视图，光谱文件按普通预览。"""
+            try:
+                sel = self.listbox.curselection()
+            except Exception:      # noqa: BLE001
+                return
+            if not sel:
+                return
+            path = self.files[sel[0]]
+            if str(path).lower().endswith((".cif", ".amc")):
+                self.open_structure(cif=path)
+            else:
+                self.preview_selected()
+
         def _on_select(self, _event=None):
             try:
                 self._update_sel_label()
@@ -10492,6 +11037,13 @@ def _run_gui():
                 self.info_var.set(T("尚未选择文件"))
                 return
             paths = [self.files[i] for i in sel]
+            # 选中的是结构文件：不画谱，给出提示并允许直接看三维
+            _cifs = [p for p in paths if str(p).lower().endswith((".cif", ".amc"))]
+            if _cifs and len(_cifs) == len(paths):
+                self._draw(None, "", "")
+                self.info_var.set(T("结构文件：%s   ·   双击查看三维结构")
+                                  % os.path.basename(_cifs[0]))
+                return
             show = paths[:8]
             series = []
             xlabel = _DEFAULT_X_HEADER
@@ -10532,6 +11084,19 @@ def _run_gui():
             self.info_var.set(note)
             self._draw(series, title, xlabel, ylabel)
 
+        def pick_structure_file(self):
+            """先选 CIF、再开结构视图（用户要的流程：选文件在前，不是藏在"结构视图"后面）。"""
+            path = filedialog.askopenfilename(
+                title=T("选择结构文件（CIF）"),
+                initialdir=self._last_cif_dir or None,
+                filetypes=[(T("结构文件"), "*.cif *.amc *.CIF"),
+                           (T("所有文件"), "*.*")])
+            if not path:
+                return None
+            self._last_cif = path
+            self._last_cif_dir = os.path.dirname(path) or self._last_cif_dir
+            return self.open_structure(cif=path)
+
         def open_structure(self, cif=None, mineral=None):
             """三维结构视图：左键拖动旋转、滚轮缩放、中键/Shift+左键平移，
             点两个原子量键长；可导出当前视角与三视图。"""
@@ -10554,6 +11119,8 @@ def _run_gui():
                     if path:
                         self._log(T("已从本地结构库找到「%s」的结构：%s")
                                   % (name, os.path.basename(path)))
+                if not path and self._last_cif and os.path.isfile(self._last_cif):
+                    path = self._last_cif          # 直接重开上一次的结构，不再弹提示
                 if not path:
                     hint = (T("本地结构库里没有「%s」的 CIF。") % name) if name else \
                         T("还没有选择结构文件。")
@@ -10570,6 +11137,8 @@ def _run_gui():
                 model = structurelib.build_model(stobj)
                 if not model["atoms"]:
                     raise structurelib.StructureError("no_atoms")
+                self._last_cif = path
+                self._last_cif_dir = os.path.dirname(path) or self._last_cif_dir
             except Exception as exc:      # noqa: BLE001
                 messagebox.showerror(T("打不开结构文件"),
                                      "%s\n\n%s" % (os.path.basename(str(path)), exc))
@@ -10577,7 +11146,9 @@ def _run_gui():
 
             state = {"yaw": 0.55, "pitch": 0.42, "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0,
                      "photo": None, "geo": None, "drag": None, "moved": False,
-                     "pick": []}
+                     "pick": [],
+                     # 图上能显示哪些数据（默认全开；每项都有勾选框）
+                     "info_items": set(structurelib.SUMMARY_ITEMS)}
 
             win = tk.Toplevel(self)
             win.title(T("晶体结构 · %s") % os.path.basename(str(path)))
@@ -10691,7 +11262,12 @@ def _run_gui():
                         "legend": legend_map.get(legend_var.get(), "right"),
                         "show_info": bool(info_var_show.get()),
                         "style": style_map.get(style_var.get(), "ball"),
-                        "legend_labels": legend_label_map()}
+                        "legend_labels": legend_label_map(),
+                        # 图上数据面板：按勾选显示哪几项（用户要求每项都能开关）
+                        "info_items": tuple(sorted(state["info_items"])),
+                        "magnetic": bool(show_moment.get()),
+                        "hide_elements": tuple(sorted(state["hide_elements"])),
+                        "repeat": tuple(state["repeat"])}
 
             def draw_overlay():
                 canvas.delete("pick")
@@ -10892,6 +11468,76 @@ def _run_gui():
                 lines.append(T("左键点两个原子：量键长"))
                 text.delete("1.0", "end")
                 text.insert("end", "\n".join(lines))
+
+            # ---- 图上显示哪些数据（每一项都能单独开关）----
+            show_moment = tk.BooleanVar(value=True)
+            disp = ttk.Frame(win)
+            disp.pack(fill="x", padx=10, pady=(0, 2))
+            ttk.Label(disp, text=T("图上显示："), foreground="#555").pack(side="left")
+            for _key, _label in (("cell", T("晶胞参数")), ("symmetry", T("对称性")),
+                                 ("counts", T("规模")), ("bonds", T("键长")),
+                                 ("angles", T("键角")), ("coordination", T("配位")),
+                                 ("bvs", T("键价和"))):
+                _v = tk.BooleanVar(value=True)
+
+                def _mk(kind=_key, var=_v):
+                    def _toggled():
+                        if var.get():
+                            state["info_items"].add(kind)
+                        else:
+                            state["info_items"].discard(kind)
+                        redraw()
+                    return _toggled
+
+                ttk.Checkbutton(disp, text=_label, variable=_v,
+                                command=_mk()).pack(side="left", padx=(0, 6))
+            ttk.Checkbutton(disp, text=T("磁矩箭头"), variable=show_moment,
+                            command=lambda: redraw()).pack(side="left", padx=(10, 0))
+
+
+            # ---- 元素可见性 + 周期复制（用户要求：能隐藏元素、能看整体晶体环境）----
+            state["hide_elements"] = set()
+            state["repeat"] = [1, 1, 1]
+            elems = sorted((model.get("chemistry") or {}).keys())
+            if elems:
+                erow = ttk.Frame(win)
+                erow.pack(fill="x", padx=10, pady=(0, 2))
+                ttk.Label(erow, text=T("显示元素"), foreground="#555").pack(side="left")
+                for _el in elems:
+                    _ev = tk.BooleanVar(value=True)
+
+                    def _mk_el(sym=_el, var=_ev):
+                        def _toggled():
+                            if var.get():
+                                state["hide_elements"].discard(sym)
+                            else:
+                                state["hide_elements"].add(sym)
+                            redraw()
+                        return _toggled
+
+                    ttk.Checkbutton(erow, text=_el, variable=_ev,
+                                    command=_mk_el()).pack(side="left", padx=(0, 4))
+
+            def apply_repeat():
+                try:
+                    state["repeat"] = [max(1, min(4, int(v.get() or 1))) for v in _rep_vars]
+                except ValueError:
+                    state["repeat"] = [1, 1, 1]
+                redraw()
+
+            rrow = ttk.Frame(win)
+            rrow.pack(fill="x", padx=10, pady=(0, 2))
+            ttk.Label(rrow, text=T("周期性排列"), foreground="#555").pack(side="left")
+            _rep_vars = []
+            for _axis in ("a", "b", "c"):
+                ttk.Label(rrow, text=_axis).pack(side="left", padx=(6, 1))
+                _rv = tk.StringVar(value="1")
+                _rep_vars.append(_rv)
+                ttk.Spinbox(rrow, from_=1, to=4, width=3, textvariable=_rv,
+                            command=apply_repeat).pack(side="left")
+            ttk.Button(rrow, text=T("应用"), command=apply_repeat).pack(side="left", padx=6)
+            ttk.Label(rrow, text=T("（看单胞在整体晶体里的环境）"),
+                      foreground="#888").pack(side="left")
 
             foot = ttk.Frame(win)
             foot.pack(fill="x", padx=10, pady=(4, 10))
@@ -11190,6 +11836,132 @@ def _run_gui():
             self._last_draw = None
             self._draw(None, "", "")
             self.info_var.set(T("尚未选择文件"))
+
+        def export_panel_grid(self):
+            """F4/F17 拼版：把选中的谱排成 A/B/C 多面板，导出一张 SVG。"""
+            if svgkit is None:
+                messagebox.showinfo(T("拼版导出"), T("svgkit 模块缺失"))
+                return
+            specs = self._selected_spectra()
+            if len(specs) < 2:
+                messagebox.showinfo(T("拼版导出"), T("请先选中 2 个以上文件"))
+                return
+            specs = specs[:9]
+            panels = [{"series": [(n, xs, ys, _PALETTE[0])],
+                       "title": n[:28], "xlabel": _DEFAULT_X_HEADER,
+                       "ylabel": _DEFAULT_Y_HEADER, "show_legend": False}
+                      for n, xs, ys in specs]
+            cols = 2 if len(panels) <= 4 else 3
+            path = filedialog.asksaveasfilename(
+                title=T("拼版导出"), defaultextension=".svg",
+                filetypes=[("SVG", "*.svg")],
+                initialfile=T("拼版") + ".svg")
+            if not path:
+                return
+            try:
+                svg, info = svgkit.plot_grid(
+                    panels, cols=cols, width_mm=171.0,
+                    height_mm=120.0 if len(panels) <= 4 else 150.0,
+                    font_size=8.0)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(svg)
+            except Exception as exc:      # noqa: BLE001
+                messagebox.showerror(T("拼版导出"), str(exc))
+                return
+            self._log(T("拼版已保存：%s（%d 张，%d 列）")
+                      % (os.path.basename(path), info["panels"], info["cols"]))
+
+        def save_preview_svg(self):
+            """导出 SVG：可选尺寸模板、色盲配色，并把图注存成同名 txt。"""
+            if svgkit is None:
+                messagebox.showinfo(T("保存为 SVG"), T("svgkit 模块缺失"))
+                return
+            if not self._last_draw:
+                messagebox.showinfo(T("保存为 SVG"), T("先在右边预览一条谱"))
+                return
+            series, title, xlabel, ylabel = self._last_draw
+            labels = [s[0] for s in series]
+
+            win = tk.Toplevel(self)
+            win.title(T("导出 SVG"))
+            win.transient(self)
+            _apply_icon(win)
+            box = ttk.Frame(win)
+            box.pack(fill="both", expand=True, padx=12, pady=10)
+            row1 = ttk.Frame(box)
+            row1.pack(fill="x")
+            ttk.Label(row1, text=T("尺寸模板")).pack(side="left")
+            preset_var = tk.StringVar(value=getattr(self, "_svg_preset", "双栏"))
+            ttk.Combobox(row1, textvariable=preset_var, state="readonly", width=10,
+                         values=list(svgkit.PRESETS)).pack(side="left", padx=6)
+            pal_var = tk.BooleanVar(value=True)
+            ttk.Checkbutton(row1, text=T("色盲友好配色"),
+                            variable=pal_var).pack(side="left", padx=10)
+            logy_var = tk.BooleanVar(value=False)
+            ttk.Checkbutton(row1, text=T("对数 Y 轴"),
+                            variable=logy_var).pack(side="left")
+            row2 = ttk.Frame(box)
+            row2.pack(fill="x", pady=(6, 0))
+            ttk.Label(row2, text=T("断轴（从…到…，留空则不断）")).pack(side="left")
+            brk_a = tk.StringVar(value="")
+            brk_b = tk.StringVar(value="")
+            ttk.Entry(row2, textvariable=brk_a, width=8).pack(side="left", padx=4)
+            ttk.Label(row2, text="~").pack(side="left")
+            ttk.Entry(row2, textvariable=brk_b, width=8).pack(side="left", padx=4)
+            ttk.Label(box, text=T("图注（会另存为同名的 .caption.txt）"),
+                      font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(8, 2))
+            cap_var = tk.StringVar(value=svgkit.caption(
+                labels, xlabel=xlabel, ylabel=ylabel, title=title))
+            ttk.Entry(box, textvariable=cap_var, width=64).pack(fill="x")
+            note = tk.StringVar(value="")
+            ttk.Label(box, textvariable=note, foreground="#555",
+                      font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(6, 0))
+
+            def do_save():
+                preset = preset_var.get() or "双栏"
+                path = filedialog.asksaveasfilename(
+                    title=T("保存为 SVG"), defaultextension=".svg",
+                    filetypes=[("SVG", "*.svg")],
+                    initialfile=T("光谱图") + ".svg")
+                if not path:
+                    return
+                brk = None
+                if brk_a.get().strip() and brk_b.get().strip():
+                    try:
+                        brk = (float(brk_a.get()), float(brk_b.get()))
+                    except ValueError:
+                        messagebox.showerror(T("保存为 SVG"), T("断轴的两个端点要填数字"))
+                        return
+                try:
+                    svg, info = svgkit.plot_svg(
+                        series, title=title, xlabel=xlabel, ylabel=ylabel,
+                        preset=preset,
+                        palette=svgkit.OKABE_ITO if pal_var.get() else None,
+                        log_y=logy_var.get(), break_at=brk)
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(svg)
+                    cap = cap_var.get().strip()
+                    if cap:
+                        cap_path = os.path.splitext(path)[0] + ".caption.txt"
+                        with open(cap_path, "w", encoding="utf-8") as fh:
+                            fh.write(cap + "\n")
+                except Exception as exc:      # noqa: BLE001
+                    messagebox.showerror(T("保存为 SVG"), str(exc))
+                    return
+                self._svg_preset = preset
+                self._svg_width_mm = info["width_mm"]
+                self._svg_height_mm = info["height_mm"]
+                self._log(T("已保存 SVG：%s（%d 条曲线，%.0f×%.0f mm，%s）")
+                          % (os.path.basename(path), info["series"],
+                             info["width_mm"], info["height_mm"], preset))
+                note.set(T("已保存：%s") % os.path.basename(path))
+                win.destroy()
+
+            btns = ttk.Frame(box)
+            btns.pack(fill="x", pady=(10, 0))
+            ttk.Button(btns, text=T("保存…"), command=do_save,
+                       style="Big.TButton").pack(side="left")
+            ttk.Button(btns, text=T("关闭"), command=win.destroy).pack(side="right")
 
         def save_preview_png(self):
             if not self._last_draw:
@@ -12241,6 +13013,15 @@ def _run_gui():
                 self._draw(None, "", "")
 
         def _draw(self, series, title, xlabel, ylabel="Intensity"):
+            # 用户在"图表设置"里填了标题/轴标签就用他的，留空则用自动值。
+            # 这样同一份数据可以出"论文用的干净标题"和"带样品名的报告标题"两版。
+            try:
+                _p = self.current_plot_options()
+                title = (str(_p.get("title_text") or "").strip() or title)
+                xlabel = (str(_p.get("x_label") or "").strip() or xlabel)
+                ylabel = (str(_p.get("y_label") or "").strip() or ylabel)
+            except Exception:      # noqa: BLE001
+                pass
             self._last_draw = (series, title, xlabel, ylabel) if series else None
             # 换了数据就回到自适应——否则上一张谱放大过，切到新谱会"看不见线"
             self._zoom = None
@@ -14441,7 +15222,7 @@ def _run_gui():
     app.mainloop()
 
 
-_MANUAL_VERSION = "2.9"
+_MANUAL_VERSION = "3.0"
 _MANUAL_TITLE = "晶体数据处理工具 · 使用说明书"
 _MANUAL_MARKER = "（说明书版本：%s）" % _MANUAL_VERSION
 _MANUAL_MARKER_EN = "(guide version: %s)" % _MANUAL_VERSION
@@ -15031,6 +15812,40 @@ IT 号||IT number
 载入结构…||Load structure...
 复位视角||Reset view
 晶胞框||Cell box
+
+晶胞参数||Cell parameters
+对称性||Symmetry
+规模||Size
+键长||Bond lengths
+配位||Coordination
+键角||Bond angles
+审计侧车已写入：%s||Audit sidecar written: %s
+写审计侧车失败：%s||Failed to write the audit sidecar: %s
+没有 audit.py，无法重放。||audit.py is missing; cannot replay.
+读不了侧车：%s||Cannot read the sidecar: %s
+重放：%s||Replay: %s
+重放失败：原命令返回 %s||Replay failed: the original command returned %s
+重放结果逐位相同（%d 个输出文件）||Replay is bit-identical (%d output files)
+重放结果有差异：||Replay differs:
+报告已生成：%s（%s 模板）||Report written: %s (%s template)
+生成报告失败：%s||Failed to build the report: %s
+静电（Madelung）能量：每原子 %.3f eV，总计 %.2f eV||Electrostatic (Madelung) energy: %.3f eV per atom, %.2f eV total
+  Madelung 常数（按最近邻 %.3f Å、单位电荷）：%.4f||  Madelung constant (r_nn %.3f A, unit charges): %.4f
+  电荷：%s||  Charges: %s
+  缺电量的元素（已跳过）：%s||  Elements without a charge (skipped): %s
+静电能量没算成：%s||Electrostatic energy failed: %s
+  提示：可以用 --charges Si=4,Al=3,Mg=2,O=-2 显式指定氧化态||  Hint: pass --charges Si=4,Al=3,Mg=2,O=-2 to set oxidation states explicitly
+结构文件：%s   ·   双击查看三维结构||Structure file: %s   ·   double-click to view in 3D
+键价和||Bond valence
+磁矩箭头||Magnetic arrows
+显示元素||Show elements
+周期性排列||Periodic repeat
+应用||Apply
+（看单胞在整体晶体里的环境）||(see one cell in the context of the crystal)
+图上显示：||Show on image:
+打开 CIF 文件…||Open CIF file...
+选择结构文件（CIF）||Choose a structure file (CIF)
+先选文件再看三维结构（记住上次打开的位置）||Pick the file first, then view the 3D structure (remembers the last folder)
 导出三视图…||Export three views...
 导出当前视角…||Export current view...
 晶体结构视图（CIF）…||Crystal structure view (CIF)...
@@ -15884,6 +16699,43 @@ A1g（最强）||A1g (strongest)
 图表设置 ▾||Chart settings ▾
 图表设置 ▴||Chart settings ▴
 非对称最小二乘（保峰）||Asymmetric least squares (peak-preserving)
+SNIP（XRD 削峰背景）||SNIP (XRD peak-clipping background)
+保存为 SVG||Save as SVG
+svdkit 模块缺失||svgkit module missing
+svgkit 模块缺失||svgkit module missing
+先在右边预览一条谱||Preview a spectrum on the right first
+光谱图||spectrum
+已保存 SVG：%s（%d 条曲线，%.0f×%.0f mm）||SVG saved: %s (%d curves, %.0f x %.0f mm)
+导出 SVG||Export SVG
+尺寸模板||Size preset
+色盲友好配色||Colour-blind-safe palette
+对数 Y 轴||Log Y axis
+断轴（从…到…，留空则不断）||Broken axis (from ... to ..., leave empty for none)
+断轴的两个端点要填数字||Both ends of the broken axis must be numbers
+红外换算：||Infrared correction:
+键价和计算失败：%s||Bond valence calculation failed: %s
+键价和（BVS）：Σ exp((R0−d)/0.37)||Bond valence sum (BVS): sum exp((R0-d)/0.37)
+元素||Element
+均值||Mean
+最小||Min
+最大||Max
+  偏离最近整数超过 0.35 的原子：%d 个（可能混占位或 CIF 有问题）||  Atoms deviating more than 0.35 from the nearest integer: %d (mixed occupancy or a suspect CIF)
+  缺 R0 参数（未参与计算）：%s||  No R0 parameter (excluded): %s
+  非氧阴离子（未参与计算）：%s||  Non-oxygen anions (excluded): %s
+不做||None
+ATR 校正（穿透深度）||ATR correction (penetration depth)
+Kubelka–Munk（漫反射）||Kubelka-Munk (diffuse reflectance)
+拼版导出||Panel grid export
+拼版导出（A/B/C）…||Panel grid (A/B/C)...
+把选中的几张谱排成多面板，一张 SVG 出稿||Arrange the selected spectra as panels in one SVG
+请先选中 2 个以上文件||Select at least two files first
+拼版||panels
+拼版已保存：%s（%d 张，%d 列）||Panel grid saved: %s (%d panels, %d columns)
+图注（会另存为同名的 .caption.txt）||Caption (saved next to the SVG as .caption.txt)
+保存…||Save...
+已保存 SVG：%s（%d 条曲线，%.0f×%.0f mm，%s）||SVG saved: %s (%d curves, %.0f x %.0f mm, %s)
+用标准样峰形：U=%.5f V=%.5f W=%.5f（R²=%.4f）||Using the standard-sample profile: U=%.5f V=%.5f W=%.5f (R2=%.4f)
+标准样峰形不可用，回退到固定 0.12°：%s||Standard-sample profile unavailable, falling back to a fixed 0.12 deg: %s
 分峰与不确定度||Peak decomposition & uncertainty
 分峰与不确定度…||Peak decomposition & uncertainty...
 标定曲线：%s   %d 点||Calibration: %s   %d points
@@ -15893,6 +16745,40 @@ A1g（最强）||A1g (strongest)
 读标定曲线失败：%s||Reading the calibration failed: %s
 --quant-y 要给数字||--quant-y needs a number
     jws2csv.py --calcurve 标定.csv --quant-y 1.23   标定曲线与定量反推||    jws2csv.py --calcurve CAL.csv --quant-y 1.23   calibration and inverse prediction
+XRD 模块缺失（xrdlib.py 没找到）。||The XRD module is missing (xrdlib.py not found).
+读峰表失败：%s||Reading the peak table failed: %s
+峰表至少要有 2 行（2θ, 半高宽）||The peak table needs at least 2 rows (2theta, FWHM)
+仪器展宽标定（%d 个标准峰）：U=%.5f V=%.5f W=%.5f  R²=%.5f||Instrument broadening (%d standard peaks): U=%.5f V=%.5f W=%.5f  R2=%.5f
+标准样标定失败：%s||Calibrating against the standard failed: %s
+  2θ        观测FWHM   仪器     校正后   表观D(nm)||  2theta   FWHM obs   inst    corrected   D_app(nm)
+  （逐峰的 D 含应变贡献，所以随角度变小；晶粒尺寸以 W–H 结果为准）||  (per-peak D includes strain, so it drops with angle; take the W-H size as the answer)
+Williamson–Hall：尺寸 %.1f nm   微应变 %.5f   R² = %.4f||Williamson-Hall: size %.1f nm   strain %.5f   R2 = %.4f
+W–H 拟合失败：%s||W-H fitting failed: %s
+    jws2csv.py --xrd-peaks 峰表.csv [--xrd-instrument 标准样.csv]   晶粒尺寸与应变||    jws2csv.py --xrd-peaks PEAKS.csv [--xrd-instrument STD.csv]   crystallite size and strain
+原位序列要给一个跟踪峰位：--series-peak 26.6||In-situ series needs a tracked peak: --series-peak 26.6
+找序列文件失败：%s||Finding the series files failed: %s
+目录里没有谱文件：%s||No spectra in that folder: %s
+一个谱也没读进来||Not a single spectrum could be read
+原位序列：%d 帧   跟踪峰 %.2f° ±%.2f°||In-situ series: %d frames   tracking %.2f° ±%.2f°
+序列||Series
+峰位||Centre
+半高宽||FWHM
+  峰位从 %.3f 变到 %.3f（Δ=%.3f°）||  Centre moved from %.3f to %.3f (delta %.3f°)
+  半高宽从 %.3f 变到 %.3f||  FWHM went from %.3f to %.3f
+跟踪表已保存：%s||Tracking table saved: %s
+写跟踪表失败：%s||Writing the tracking table failed: %s
+    jws2csv.py --xrd-series 目录 --series-peak 26.6   原位序列：峰位/半宽随温度||    jws2csv.py --xrd-series FOLDER --series-peak 26.6   in-situ centre/FWHM versus temperature
+定量表里没有有效行（需要：相名, 强度, RIR[, 强度误差]）||No valid rows in the QPA table (need: phase, intensity, RIR[, intensity error])
+RIR 定量失败：%s||RIR quantification failed: %s
+RIR 定量相分析（%d 相）||RIR quantitative phase analysis (%d phases)
+相||Phase
+质量分数||Fraction
+误差||Error
+  合计 %.2f%%||  Total %.2f%%
+读谱失败：%s||Reading the pattern failed: %s
+结晶度计算失败：%s||Crystallinity calculation failed: %s
+结晶度：%.1f%%   晶相面积 %.1f   非晶面积 %.1f   晶峰 %d 个||Crystallinity: %.1f%%   crystalline area %.1f   amorphous area %.1f   peaks %d
+    jws2csv.py --xrd-qpa 定量表.csv    RIR 相含量；--xrd-crystallinity 谱.csv   结晶度||    jws2csv.py --xrd-qpa QPA.csv    RIR phase fractions; --xrd-crystallinity PATTERN.csv   crystallinity
 定量（标定曲线）…||Quantification (calibration)...
 用一组已知浓度的标准样建曲线，再反推未知样的浓度||Build a curve from standards of known concentration, then invert an unknown
 框选谱段，拟合成多个峰，每个参数带 ±||Select a range, fit several peaks, every parameter gets a ±
@@ -16624,7 +17510,7 @@ _MANUAL_SECTIONS = [
 
 预处理与归属
   --despike --despike-thresh 10 --despike-window 5
-  --baseline iterpoly|rolling_ball|rolling|poly2|linear|asls
+  --baseline iterpoly|rolling_ball|rolling|poly2|linear|asls|snip
   --baseline-degree 5 --baseline-iters 20 --baseline-window 60
   --smooth 9 --normalize max --calib 520.6,520.7 --mineral Zircon
 
@@ -16648,6 +17534,15 @@ _MANUAL_SECTIONS = [
   --rruff-export 矿物名  --rruff-fetch 矿物名  --import-pkg 路径.zip
   --mineral-search 名称  --by-element "Zr Si"  --by-formula SiO2
   --mineral-info 名称  --rruff-info 名称
+
+衍射定量与尺寸（v2.10 新增）
+  --xrd-peaks 峰表.csv [--xrd-instrument 标准样.csv] [--wavelength 1.5406] [--xrd-k 0.9]
+        峰表两列（2θ, 半高宽）：打印逐峰表观尺寸，并给 Williamson–Hall 的尺寸与应变。
+        给标准样就先用它标定仪器展宽（Caglioti U/V/W）再扣掉。
+  --xrd-qpa 定量表.csv           RIR 定量相分析（相名, 强度, RIR[, 强度误差]）
+  --xrd-crystallinity 谱.csv [--xrd-cryst-range 10,60]   结晶度（SNIP 包络法）
+  --xrd-series 目录 --series-peak 26.6 [--series-window 1.5]
+        原位序列：逐帧跟踪一个反射，输出峰位/半宽随序列的变化，并存跟踪表 CSV
 
 谱处理与定量（v2.9 新增）
   --fit-peaks 谱.csv [--fit-range 600,700] [--fit-max 6] [--fit-share-width]
@@ -17808,6 +18703,17 @@ Geometry
     boundary point the wrong way and the volume comes out up to 2x wrong
     (quartz once gave 2.63 / 2.63 / 3.78 A3; it is 2.135 A3 for all three,
     Baur 0.28%).
+
+Diffraction quantification and size (new in v2.10)
+  --xrd-peaks PEAKS.csv [--xrd-instrument STD.csv] [--wavelength 1.5406] [--xrd-k 0.9]
+        two-column peak table (2theta, FWHM): prints a per-peak apparent size, then the
+        Williamson-Hall size and strain. Give a standard sample and the instrument
+        broadening (Caglioti U/V/W) is calibrated and removed first.
+  --xrd-qpa QPA.csv               RIR quantitative phase analysis (phase, intensity, RIR[, err])
+  --xrd-crystallinity PATTERN.csv [--xrd-cryst-range 10,60]   crystallinity (SNIP envelope)
+  --xrd-series FOLDER --series-peak 26.6 [--series-window 1.5]
+        in-situ series: tracks one reflection frame by frame and reports centre/FWHM
+        versus the series, saving a tracking CSV
 
 Spectrum processing and quantification (new in v2.9)
   --fit-peaks SPECTRUM.csv [--fit-range 600,700] [--fit-max 6] [--fit-share-width]

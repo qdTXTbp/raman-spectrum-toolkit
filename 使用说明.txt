@@ -1,6 +1,6 @@
 ﻿晶体数据处理工具 · Crystal Data Toolkit  使用说明书
 （JASCO .jws 光谱转换 · 拉曼峰分析 · 矿物鉴定）
-（说明书版本：2.9）
+（说明书版本：3.0）
 ============================================================
 
 一句话介绍：
@@ -718,7 +718,7 @@
 
 预处理与归属
   --despike --despike-thresh 10 --despike-window 5
-  --baseline iterpoly|rolling_ball|rolling|poly2|linear|asls
+  --baseline iterpoly|rolling_ball|rolling|poly2|linear|asls|snip
   --baseline-degree 5 --baseline-iters 20 --baseline-window 60
   --smooth 9 --normalize max --calib 520.6,520.7 --mineral Zircon
 
@@ -742,6 +742,15 @@
   --rruff-export 矿物名  --rruff-fetch 矿物名  --import-pkg 路径.zip
   --mineral-search 名称  --by-element "Zr Si"  --by-formula SiO2
   --mineral-info 名称  --rruff-info 名称
+
+衍射定量与尺寸（v2.10 新增）
+  --xrd-peaks 峰表.csv [--xrd-instrument 标准样.csv] [--wavelength 1.5406] [--xrd-k 0.9]
+        峰表两列（2θ, 半高宽）：打印逐峰表观尺寸，并给 Williamson–Hall 的尺寸与应变。
+        给标准样就先用它标定仪器展宽（Caglioti U/V/W）再扣掉。
+  --xrd-qpa 定量表.csv           RIR 定量相分析（相名, 强度, RIR[, 强度误差]）
+  --xrd-crystallinity 谱.csv [--xrd-cryst-range 10,60]   结晶度（SNIP 包络法）
+  --xrd-series 目录 --series-peak 26.6 [--series-window 1.5]
+        原位序列：逐帧跟踪一个反射，输出峰位/半宽随序列的变化，并存跟踪表 CSV
 
 谱处理与定量（v2.9 新增）
   --fit-peaks 谱.csv [--fit-range 600,700] [--fit-max 6] [--fit-share-width]

@@ -41,24 +41,53 @@ TOPICS = ["raman-spectroscopy", "raman", "spectroscopy", "spectrum-converter", "
           "xrd", "infrared", "desktop-app", "tkinter", "python", "bilingual",
           "geoscience", "materials-science"]
 
-FILES = [
-    ".gitignore", "README.md", "LICENSE", "CHANGELOG.md", "jws2csv.py",
-    "structurelib.py", "structure_data.py", "structure_import.py", "structure_db.py",
-    "使用说明.txt", "User_Guide.txt", "启动晶体数据处理工具.bat",
-    "assets/icon.png", "assets/icon.ico", "assets/icon_64.b64",
-    "assets/make_icon.py", "assets/embed_icon.py",
-    "assets/make_readme_images.py", "assets/make_release.py",
-    "assets/publish_github.py", "assets/make_structure_data.py",
-    "docs/example_spectrum.png", "docs/example_pairing.png", "docs/example_overlay.png",
-    "tests/test_i18n_kernel.py", "tests/test_ui_english.py",
-    "tests/test_output_english.py", "tests/test_cli_english.py",
-    "tests/test_dialog_layout.py", "tests/test_overlay_dash.py",
-    "tests/test_overlay_preview.py", "tests/test_batch_pair_identify.py",
-    "tests/test_download_engine.py", "tests/test_legend_layout.py",
-    "tests/test_structurelib.py", "tests/test_structure_import.py",
-    "tests/test_structure_view.py", "tests/test_structure_db.py",
-    "tests/test_ui_layout.py",
-]
+SKIP_DIRS = ("工具数据", "dist", "build", "分析结果", "__pycache__", ".git",
+             "_转换结果", "临时")
+SKIP_EXT = (".zip", ".exe", ".pyc", ".7z", ".log", ".tmp", ".gitignore.bak")
+MAX_BYTES = 1_500_000
+
+
+def _collect_files():
+    """收集要发布的文件：以 git 索引为准，过滤掉数据目录与二进制大件。
+
+    以前这里是手写清单，已经漏掉过 speclib / units / audit / report / rsapi 等模块
+    —— 而 Git Data API 提交的是整棵树，漏掉的文件会被从远端**删掉**。
+    改成自动收集之后，新增模块不会再被漏掉。
+    """
+    try:
+        import subprocess
+        out = subprocess.check_output(["git", "ls-files"], cwd=ROOT,
+                                      stderr=subprocess.DEVNULL)
+        names = [n for n in out.decode("utf-8", "replace").split("\n") if n]
+    except Exception:                      # noqa: BLE001
+        names = []
+        for root, dirs, files in os.walk(ROOT):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+            for f in files:
+                rel = os.path.relpath(os.path.join(root, f), ROOT).replace(os.sep, "/")
+                names.append(rel)
+
+    picked = []
+    for rel in names:
+        rel = rel.replace(chr(92), "/")
+        if not rel or rel.startswith("."):
+            continue
+        parts = rel.split("/")
+        if any(part in SKIP_DIRS for part in parts[:-1]):
+            continue
+        if rel.lower().endswith(SKIP_EXT):
+            continue
+        full = os.path.join(ROOT, rel.replace("/", os.sep))
+        try:
+            if not os.path.isfile(full) or os.path.getsize(full) > MAX_BYTES:
+                continue
+        except OSError:
+            continue
+        picked.append(rel)
+    return sorted(picked)
+
+
+FILES = _collect_files()
 
 TOK = None
 

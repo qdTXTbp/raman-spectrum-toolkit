@@ -642,3 +642,235 @@ def inverse_predict(y0, cal, y_err=None):
     if y_err:
         var += (float(y_err) ** 2) / (b * b)
     return {"x": x0, "x_err": math.sqrt(max(0.0, var))}
+
+
+def stitch(segments, blend=True):
+    """把多段谱按 x 顺序拼成一条（E16）。
+
+    segments: [(xs, ys), ...]；重叠区用线性权重过渡，避免接缝处出现台阶。
+    返回 (xs, ys, info)，info 里记录每个接缝的重叠范围与没有重叠的间隙。
+    "不问就拼"是危险的：两段强度标定不同、或中间真的有断档，都得让人看见，
+    所以 info 里把 seams / gaps 都列出来，不闷声处理。
+    """
+    segs = []
+    for xs, ys in segments:
+        pairs = [(float(xs[i]), float(ys[i])) for i in range(min(len(xs), len(ys)))]
+        if pairs:
+            pairs.sort()
+            segs.append(pairs)
+    if not segs:
+        raise ValueError("没有可拼的数据段")
+    segs.sort(key=lambda s: s[0][0])
+
+    out_x = [p[0] for p in segs[0]]
+    out_y = [p[1] for p in segs[0]]
+    seams = []
+    gaps = []
+
+    for nxt in segs[1:]:
+        nx = [p[0] for p in nxt]
+        ny = [p[1] for p in nxt]
+        cur_lo, cur_hi = out_x[0], out_x[-1]
+        n_lo, n_hi = nx[0], nx[-1]
+        ov_lo = max(cur_lo, n_lo)
+        ov_hi = min(cur_hi, n_hi)
+        if ov_hi > ov_lo:
+            seams.append((ov_lo, ov_hi))
+            grid = [x for x in nx if ov_lo <= x <= ov_hi]
+            if not grid:
+                grid = out_x[-1:]
+            prev_y = resample(out_x, out_y, grid)
+            new_y = resample(nx, ny, grid)
+            keep_x, keep_y = [], []
+            for i, gx in enumerate(grid):
+                if blend and ov_hi > ov_lo:
+                    w = (gx - ov_lo) / (ov_hi - ov_lo)
+                else:
+                    w = 1.0
+                keep_x.append(gx)
+                keep_y.append(prev_y[i] * (1.0 - w) + new_y[i] * w)
+            # 丢掉旧段在重叠区之后的点，再接上新段剩下的部分
+            cut = [i for i, x in enumerate(out_x) if x < ov_lo]
+            out_x = [out_x[i] for i in cut]
+            out_y = [out_y[i] for i in cut]
+            out_x.extend(keep_x)
+            out_y.extend(keep_y)
+            tail = [i for i, x in enumerate(nx) if x > ov_hi]
+            out_x.extend(nx[i] for i in tail)
+            out_y.extend(ny[i] for i in tail)
+        else:
+            gaps.append((cur_hi, n_lo))
+            out_x.extend(nx)
+            out_y.extend(ny)
+    info = {"segments": len(segs), "seams": seams, "gaps": gaps,
+            "points": len(out_x),
+            "x_range": (out_x[0], out_x[-1])}
+    return out_x, out_y, info
+
+
+# ---- E18 批量对齐 / E17 内标归一 ----
+def align_shifts(series, ref_index=0, max_shift=None, step=None):
+    """把一组谱对齐到参考谱（E18）。
+
+    series: [(xs, ys), ...]；返回 (shifts, aligned)，shifts[i] 是"第 i 条要平移多少"
+    （正值表示往大 x 方向挪）。参考谱自身位移记 0。
+
+    不假设"所有谱都同轴"：每对都先重采样到公共区间（xcorr_shift 内部做），
+    所以不同仪器、不同起始点的谱也能对。
+    """
+    if not series:
+        return [], []
+    ref_index = max(0, min(int(ref_index), len(series) - 1))
+    rx, ry = series[ref_index]
+    shifts = []
+    aligned = []
+    for i, (xs, ys) in enumerate(series):
+        if i == ref_index:
+            shifts.append(0.0)
+            aligned.append((list(xs), list(ys)))
+            continue
+        # xcorr_shift 返回字典 {"shift","corr","grid_step"}（不是裸数字）。
+        # 它的 shift 是"y2 相对 y1 偏了多少"，所以修正量要取负：
+        # 第一版直接相加，谱被推得更远（+2 的谱越修越偏，实测主峰差到 9.5 cm⁻¹）。
+        res = xcorr_shift(rx, ry, xs, ys, max_shift=max_shift, step=step)
+        d = float(res["shift"]) if isinstance(res, dict) else float(res)
+        sh = -d
+        shifts.append(sh)
+        aligned.append(([v + sh for v in xs], list(ys)))
+    return shifts, aligned
+
+
+def band_factor(xs, ys, lo, hi, mode="area", baseline=0.0):
+    """内标归一因子（E17）：用 [lo, hi] 区间的面积或高度做基准。
+
+    返回 {"factor", "value", "n"}；factor 是"乘多少能让这条谱的内标等于 1"。
+    区间内没有点时抛 ValueError——静默返回 1.0 会让人以为归一了，其实没动。
+    """
+    lo = float(lo)
+    hi = float(hi)
+    if hi < lo:
+        lo, hi = hi, lo
+    pts = [(xs[i], ys[i] - baseline) for i in range(min(len(xs), len(ys)))
+           if lo <= xs[i] <= hi]
+    if len(pts) < 3:
+        raise ValueError("内标区间 [%g, %g] 里的点太少（%d 个）" % (lo, hi, len(pts)))
+    pts.sort()
+    if str(mode).lower() == "height":
+        value = max(p[1] for p in pts)
+    else:
+        value = 0.0
+        for i in range(1, len(pts)):
+            value += 0.5 * (pts[i][1] + pts[i - 1][1]) * (pts[i][0] - pts[i - 1][0])
+    if abs(value) < 1e-12:
+        raise ValueError("内标区间的强度约为 0，无法归一")
+    return {"factor": 1.0 / value, "value": value, "n": len(pts), "mode": mode}
+
+
+# ---- E13 数据清洗：平滑 / 裁剪 / 重采样 ----
+def savitzky_golay(y, window=7, order=2):
+    """Savitzky–Golay 平滑（保峰形，不像滑动平均那样削峰）。
+
+    做法：对窗口内做 order 阶多项式最小二乘，取中心点的拟合值。
+    系数只算一次（对每个窗口位置相同），所以整体是 O(n·w) 而不是 O(n·w³)。
+    端点用"镜像延拓"，否则两端会被压平。
+    """
+    n = len(y)
+    w = int(window)
+    if w % 2 == 0:
+        w += 1
+    if w < 3 or n < w:
+        return [float(v) for v in y]
+    w = min(w, n if n % 2 == 1 else n - 1)
+    half = w // 2
+    k = int(order)
+    if k < 0:
+        k = 0
+    if k >= w:
+        k = w - 1
+
+    # 解 (AᵀA) c = Aᵀ y，只保留中心点的系数
+    m = k + 1
+    ata = [[0.0] * m for _ in range(m)]
+    at = [0.0] * m
+    for i in range(w):
+        t = i - half
+        pw = [1.0]
+        for _ in range(1, m):
+            pw.append(pw[-1] * t)
+        for a in range(m):
+            at[a] += pw[a]
+            for b in range(m):
+                ata[a][b] += pw[a] * pw[b]
+    # Gauss-Jordan 求 (AᵀA)⁻¹
+    aug = [row[:] + [1.0 if i == j else 0.0 for j in range(m)] for i, row in enumerate(ata)]
+    for col in range(m):
+        piv = max(range(col, m), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-12:
+            return [float(v) for v in y]
+        aug[col], aug[piv] = aug[piv], aug[col]
+        div = aug[col][col]
+        aug[col] = [v / div for v in aug[col]]
+        for r in range(m):
+            if r != col and abs(aug[r][col]) > 1e-15:
+                f = aug[r][col]
+                aug[r] = [aug[r][c] - f * aug[col][c] for c in range(2 * m)]
+    inv = [row[m:] for row in aug]
+    # 中心点对应的那行设计向量是 [1, 0, 0, ...]
+    coef = [inv[a][0] for a in range(m)]
+    weights = []
+    for i in range(w):
+        t = i - half
+        pw = [1.0]
+        for _ in range(1, m):
+            pw.append(pw[-1] * t)
+        weights.append(sum(coef[a] * pw[a] for a in range(m)))
+
+    # 端点用**线性外推**而不是镜像：镜像会把线性信号的斜率折反，
+    # 两端因此被压平（实测线性序列在端点误差 0.5 以上）；线性外推对线性信号是精确的。
+    head = []
+    if half:
+        s0 = float(y[1]) - float(y[0])
+        for i in range(half, 0, -1):
+            head.append(float(y[0]) - s0 * i)
+    tail = []
+    if half:
+        s1 = float(y[n - 1]) - float(y[n - 2])
+        for i in range(1, half + 1):
+            tail.append(float(y[n - 1]) + s1 * i)
+    ext = head + [float(v) for v in y] + tail
+    out = []
+    for i in range(n):
+        acc = 0.0
+        for j in range(w):
+            acc += weights[j] * ext[i + j]
+        out.append(acc)
+    return out
+
+
+def trim(xs, ys, lo=None, hi=None):
+    """按 x 区间裁剪，返回 (xs, ys)。区间外的点直接丢掉（不插值）。"""
+    out_x, out_y = [], []
+    for i in range(min(len(xs), len(ys))):
+        x = xs[i]
+        if lo is not None and x < lo:
+            continue
+        if hi is not None and x > hi:
+            continue
+        out_x.append(x)
+        out_y.append(ys[i])
+    if len(out_x) < 2:
+        raise ValueError("裁剪后少于 2 个点（区间 [%s, %s]）" % (lo, hi))
+    return out_x, out_y
+
+
+def resample_linear(xs, ys, step, lo=None, hi=None):
+    """按固定步长重采样（线性插值），用于把不同采样率的谱拉到同一网格。"""
+    lo = min(xs) if lo is None else lo
+    hi = max(xs) if hi is None else hi
+    if step <= 0:
+        raise ValueError("步长必须为正")
+    n = int(round((hi - lo) / step))
+    if n < 1:
+        raise ValueError("区间太窄，放不下一个步长")
+    grid = [lo + i * step for i in range(n + 1)]
+    return grid, resample(xs, ys, grid)

@@ -89,8 +89,11 @@ def stage_package(exe_path):
 
     src_dir = os.path.join(target, "源码")
     os.makedirs(src_dir, exist_ok=True)
-    for name in ("jws2csv.py", "structurelib.py", "structure_data.py",
-                 "structure_import.py", "structure_db.py"):
+    # 全部顶层模块都带上：以前只拷 5 个，绿色版里的"源码"缺 speclib/xrdlib 等，
+    # 想自己改代码的人一跑就 ImportError。
+    for name in sorted(os.listdir(ROOT)):
+        if not name.endswith(".py"):
+            continue
         copy_into(os.path.join(ROOT, name), os.path.join(src_dir, name))
     copy_into(os.path.join(ROOT, "启动晶体数据处理工具.bat"),
               os.path.join(src_dir, "启动晶体数据处理工具.bat"))

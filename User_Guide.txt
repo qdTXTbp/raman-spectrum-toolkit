@@ -1,6 +1,6 @@
 ﻿Crystal Data Toolkit  User Guide
 (JASCO .jws conversion - Raman peak analysis - mineral identification)
-(guide version: 2.9)
+(guide version: 3.0)
 ============================================================
 
 In one sentence:
@@ -1016,6 +1016,17 @@ Geometry
     boundary point the wrong way and the volume comes out up to 2x wrong
     (quartz once gave 2.63 / 2.63 / 3.78 A3; it is 2.135 A3 for all three,
     Baur 0.28%).
+
+Diffraction quantification and size (new in v2.10)
+  --xrd-peaks PEAKS.csv [--xrd-instrument STD.csv] [--wavelength 1.5406] [--xrd-k 0.9]
+        two-column peak table (2theta, FWHM): prints a per-peak apparent size, then the
+        Williamson-Hall size and strain. Give a standard sample and the instrument
+        broadening (Caglioti U/V/W) is calibrated and removed first.
+  --xrd-qpa QPA.csv               RIR quantitative phase analysis (phase, intensity, RIR[, err])
+  --xrd-crystallinity PATTERN.csv [--xrd-cryst-range 10,60]   crystallinity (SNIP envelope)
+  --xrd-series FOLDER --series-peak 26.6 [--series-window 1.5]
+        in-situ series: tracks one reflection frame by frame and reports centre/FWHM
+        versus the series, saving a tracking CSV
 
 Spectrum processing and quantification (new in v2.9)
   --fit-peaks SPECTRUM.csv [--fit-range 600,700] [--fit-max 6] [--fit-share-width]
