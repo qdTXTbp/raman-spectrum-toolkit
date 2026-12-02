@@ -280,7 +280,11 @@ def changelog_section(version=None):
         if line.startswith("## "):
             if grab:
                 break
-            grab = line[3:].strip().lstrip("v") == ver
+            # 标题可能带后缀（如"## v2.9（进行中）"），只取版本号部分比较：
+            # 以前是整行比较，标题一加括号就取不到正文，Release 说明悄悄变成空模板。
+            head = line[3:].strip().lstrip("v")
+            m2 = re.match(r"(\d+(?:\.\d+)*)", head)
+            grab = bool(m2) and m2.group(1) == ver
             continue
         if grab:
             out.append(line)

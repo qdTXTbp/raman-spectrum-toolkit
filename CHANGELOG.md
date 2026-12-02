@@ -1,6 +1,6 @@
 # 更新日志 · Changelog
 
-## v2.9（进行中）
+## v2.9
 
 * **新增 asLS（非对称最小二乘）基线**：保峰基线，拉曼/荧光谱的常用首选。
   * 新模块 `speclib.py`（纯计算、不依赖 numpy / tkinter），用带状 Cholesky 解五对角方程，
