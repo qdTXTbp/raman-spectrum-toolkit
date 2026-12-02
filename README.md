@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="assets/icon.png" width="128" alt="Raman Spectrum Toolkit">
+<img src="assets/icon.png" width="128" alt="Crystal Data Toolkit">
 
-# 拉曼光谱工具 · Raman Spectrum Toolkit
+# 晶体数据处理工具 · Crystal Data Toolkit
 
-**JASCO `.jws` 光谱转换 · 拉曼峰分析 · 矿物鉴定**
+**光谱转换 · 拉曼峰分析 · 矿物鉴定 · 晶体结构 · 粉末衍射**
 **Convert · Analyze · Identify — JASCO `.jws` / CSV / SPC / JCAMP-DX spectra**
 
 <b>中文</b> ｜ <a href="#english">English</a>
@@ -62,9 +62,9 @@
 
 ### 方式一：绿色版（推荐，免安装）
 
-1. 到 **[Releases](../../releases)** 下载最新的 `RamanSpectrumToolkit-v2.x.zip`
+1. 到 **[Releases](../../releases)** 下载最新的 `CrystalDataToolkit-v2.x.zip`
 2. 解压到任意目录（含中文路径也可以）
-3. 双击 `RamanSpectrumToolkit.exe`
+3. 双击 `CrystalDataToolkit.exe`
 
 不需要 Python，不写注册表，不联网也能用（联网只用于下载参考谱）。
 所有工具自己下载/生成的数据都写在解压目录的 `工具数据/` 里，不会污染样品文件夹。
@@ -76,7 +76,7 @@ pip install pillow openpyxl        # PNG 出图与 Excel 导出需要；只用 C
 python jws2csv.py                  # 打开图形界面
 ```
 
-也可以双击 `启动拉曼光谱工具.bat`（自动寻找本机 Python）。
+也可以双击 `启动晶体数据处理工具.bat`（自动寻找本机 Python）。
 
 ## 命令行速查
 
@@ -234,7 +234,7 @@ jws2csv.py --struct-fetch cod:9005251                 # 下载入库
 
 ## English
 
-**Raman Spectrum Toolkit** is a Windows desktop tool that turns raw spectrometer exports
+**Crystal Data Toolkit** is a Windows desktop tool that turns raw spectrometer exports
 (JASCO `.jws`, `.csv`, `.spc`, JCAMP-DX `.jdx`, `.txt`, `.xlsx`) into charts and usable data,
 and bundles the everyday Raman workflow: peak detection and fitting, mineral peak assignment,
 **unknown-spectrum identification** against RRUFF / ROD reference libraries, pairing,
@@ -261,8 +261,8 @@ The GUI, CLI, reports and manuals are **fully bilingual (Chinese / English)**.
 
 **Portable build (no Python needed)**
 
-1. Download the latest `RamanSpectrumToolkit-v2.x.zip` from **[Releases](../../releases)**
-2. Unpack anywhere and run `RamanSpectrumToolkit.exe`
+1. Download the latest `CrystalDataToolkit-v2.x.zip` from **[Releases](../../releases)**
+2. Unpack anywhere and run `CrystalDataToolkit.exe`
 
 Everything the tool downloads or produces stays inside `工具数据/` next to the executable,
 so your sample folders are never touched.

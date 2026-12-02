@@ -77,7 +77,7 @@ print("=== 命令行英文输出 ===")
 exe = [sys.executable, os.path.join(ROOT, "jws2csv.py")]
 # 磁盘上的真实目录名、内置矿物表里的中文矿物名属于“数据”，不算界面残留
 DATA_OK = set("工具数据参考谱库RRUFF数据包分析结果启动转换工具光谱转换工具使用说明"
-              "启动拉曼光谱工具拉曼光谱工具")
+              "启动晶体数据处理工具晶体数据处理工具")
 for rec in T._MINERAL_DB:
     DATA_OK |= set(rec["cn"])
 PATH_RE = re.compile(r"[A-Za-z]:\\")

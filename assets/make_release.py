@@ -6,7 +6,7 @@
 流程：
   1. 用 PyInstaller 把 jws2csv.py 打包成单文件 exe（图标用 assets/icon.ico）；
   2. 组装成一个自包含目录：exe + 中英说明书 + README + 图标 + 工具数据 + 源码；
-  3. 压缩成 dist/RamanSpectrumToolkit-v<版本>.zip。
+  3. 压缩成 dist/CrystalDataToolkit-v<版本>.zip。
 
 注意：工具数据只带入“参考谱库 / RRUFF数据包 / 分析结果(_说明.txt)”，
       本机分析产生的临时结果不会被打进发布包。
@@ -22,8 +22,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
 BUILD = os.path.join(ROOT, "_build_release")
 STAGE = os.path.join(BUILD, "stage")
-EXE = "RamanSpectrumToolkit.exe"
-PKG = "RamanSpectrumToolkit"
+EXE = "CrystalDataToolkit.exe"
+PKG = "CrystalDataToolkit"
 # 随包附带的“起步数据包”（README / 说明书里承诺的开箱即可离线检索那一份）。
 # 不能整个目录照搬：用户自己下载的大包动辄几百 MB，会把 39 MB 的发布包撑到 460 MB。
 BUNDLED_PACKAGES = ("unrated_unoriented.zip",
@@ -41,7 +41,7 @@ def build_exe():
     work = os.path.join(BUILD, "pyi")
     dist = os.path.join(BUILD, "dist")
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile",
-           "--windowed", "--name", "RamanSpectrumToolkit",
+           "--windowed", "--name", "CrystalDataToolkit",
            "--icon", os.path.join(ASSETS, "icon.ico"),
            "--distpath", dist, "--workpath", work,
            "--specpath", work,
@@ -92,8 +92,8 @@ def stage_package(exe_path):
     for name in ("jws2csv.py", "structurelib.py", "structure_data.py",
                  "structure_import.py", "structure_db.py"):
         copy_into(os.path.join(ROOT, name), os.path.join(src_dir, name))
-    copy_into(os.path.join(ROOT, "启动拉曼光谱工具.bat"),
-              os.path.join(src_dir, "启动拉曼光谱工具.bat"))
+    copy_into(os.path.join(ROOT, "启动晶体数据处理工具.bat"),
+              os.path.join(src_dir, "启动晶体数据处理工具.bat"))
     copy_into(os.path.join(ROOT, "tests"), os.path.join(src_dir, "tests"))
     return target
 

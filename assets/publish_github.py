@@ -13,7 +13,7 @@
     1. 取令牌 → GET /user 确认身份
     2. 逐个文件上传为 blob（含二进制）→ tree → commit → 更新 main 分支
     3. 设置仓库 topics
-    4. 建 Release（已存在则沿用）并上传 dist/RamanSpectrumToolkit-v<版本>.zip
+    4. 建 Release（已存在则沿用）并上传 dist/CrystalDataToolkit-v<版本>.zip
 """
 import argparse
 import base64
@@ -30,11 +30,11 @@ OWNER = "qdTXTbp"
 REPO = "raman-spectrum-toolkit"
 API = "https://api.github.com"
 
-DESC = ("Raman Spectrum Toolkit: convert JASCO .jws / CSV / SPC / JCAMP-DX spectra to CSV, "
+DESC = ("Crystal Data Toolkit: convert JASCO .jws / CSV / SPC / JCAMP-DX spectra to CSV, "
         "Excel, PNG; detect, delete and fit Raman peaks, assign mineral bands, search ROD / "
         "RRUFF reference libraries, identify unknown spectra one by one or a whole folder in "
         "batch, pair measured spectra against a reference set, overlay multiple datasets with "
-        "draggable legends. Bilingual EN/ZH Windows desktop tool. 拉曼光谱工具：转换 · 分析 · 矿物鉴定")
+        "draggable legends. Bilingual EN/ZH Windows desktop tool. 晶体数据处理工具：转换 · 分析 · 矿物鉴定")
 
 TOPICS = ["raman-spectroscopy", "raman", "spectroscopy", "spectrum-converter", "jasco",
           "jws", "mineral-identification", "rruff", "rod-database", "peak-fitting",
@@ -44,7 +44,7 @@ TOPICS = ["raman-spectroscopy", "raman", "spectroscopy", "spectrum-converter", "
 FILES = [
     ".gitignore", "README.md", "LICENSE", "CHANGELOG.md", "jws2csv.py",
     "structurelib.py", "structure_data.py", "structure_import.py", "structure_db.py",
-    "使用说明.txt", "User_Guide.txt", "启动拉曼光谱工具.bat",
+    "使用说明.txt", "User_Guide.txt", "启动晶体数据处理工具.bat",
     "assets/icon.png", "assets/icon.ico", "assets/icon_64.b64",
     "assets/make_icon.py", "assets/embed_icon.py",
     "assets/make_readme_images.py", "assets/make_release.py",
@@ -57,6 +57,7 @@ FILES = [
     "tests/test_download_engine.py", "tests/test_legend_layout.py",
     "tests/test_structurelib.py", "tests/test_structure_import.py",
     "tests/test_structure_view.py", "tests/test_structure_db.py",
+    "tests/test_ui_layout.py",
 ]
 
 TOK = None
@@ -158,7 +159,7 @@ def main():
     args = ap.parse_args()
 
     tag = "v" + version()
-    zip_path = os.path.join(ROOT, "dist", "RamanSpectrumToolkit-%s.zip" % tag)
+    zip_path = os.path.join(ROOT, "dist", "CrystalDataToolkit-%s.zip" % tag)
     TOK = read_token(args.token_file)
 
     _st, me = call("GET", API + "/user")
@@ -241,7 +242,7 @@ def main():
     else:
         _st, rel = call("POST", "%s/repos/%s/%s/releases" % (API, OWNER, REPO),
                         {"tag_name": tag, "target_commitish": "main",
-                         "name": "%s · 拉曼光谱工具 Raman Spectrum Toolkit" % tag,
+                         "name": "%s · 晶体数据处理工具 Crystal Data Toolkit" % tag,
                          "body": release_body(tag),
                          "draft": False, "prerelease": False})
         print("· Release 已创建：%s" % rel.get("html_url"))
@@ -288,12 +289,12 @@ def changelog_section(version=None):
 
 def release_body(tag):
     """Release 正文：说明 + 下载方式 + CHANGELOG 最新一节的要点。"""
-    intro = """## 拉曼光谱工具 · Raman Spectrum Toolkit {tag}
+    intro = """## 晶体数据处理工具 · Crystal Data Toolkit {tag}
 
 JASCO `.jws` 光谱转换 · 拉曼峰分析 · 矿物鉴定 · 晶体结构 · 衍射 · 体数据（中英双语，Windows 绿色版）
 
 ### 下载
-下载下面的压缩包，解压到任意目录，双击 `RamanSpectrumToolkit.exe` 即可。
+下载下面的压缩包，解压到任意目录，双击 `CrystalDataToolkit.exe` 即可。
 免安装、不写注册表，所有数据都写在解压目录的 `工具数据/` 里。
 """
     notes = changelog_section(tag)

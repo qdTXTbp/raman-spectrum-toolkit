@@ -1113,12 +1113,14 @@ def render_structure(path, model, title="", opts=None, return_geometry=False):
         else:      # right
             lx, ly = plot_x1 + 10, plot_y0 + 2
         lw = 0.0
+        custom = opts.get("legend_labels") or {}
         for idx, sym in enumerate(ordered):
             yy = ly + idx * row_h
             color = element_color(sym)
             draw.rectangle([lx, yy + row_h * 0.22, lx + f_size_note, yy + row_h * 0.78],
                            fill=color)
-            label = "%s %d" % (sym, counts[sym])
+            # 图例文字可改：legend_labels 里给了就用给的（例如 O → 氧），否则默认"元素 数量"
+            label = str(custom.get(sym) or "").strip() or ("%s %d" % (sym, counts[sym]))
             draw.text((lx + f_size_note + 6, yy), label, font=f_note,
                       fill=opts.get("legend_color") or (214, 222, 234))
             try:

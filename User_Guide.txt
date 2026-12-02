@@ -1,6 +1,6 @@
-﻿Raman Spectrum Toolkit  User Guide
+﻿Crystal Data Toolkit  User Guide
 (JASCO .jws conversion - Raman peak analysis - mineral identification)
-(guide version: 2.7)
+(guide version: 2.8)
 ============================================================
 
 In one sentence:
@@ -10,7 +10,7 @@ In one sentence:
   mineral is unknown), and writes batch conversions and analysis reports.
 
 How to start (the 30-second version)
-  1. Launch the tool: RamanSpectrumToolkit.exe  (or run jws2csv.py with no arguments)
+  1. Launch the tool: CrystalDataToolkit.exe  (or run jws2csv.py with no arguments)
   2. Click [Add files] and choose your .jws file(s), or run the batch entry
   3. Look at the chart on the right; peaks are labelled automatically
   4. Click [Start conversion] and choose Excel / PNG / CSV as needed
@@ -57,7 +57,7 @@ Language
 1. Five-minute start
 ============================================================
 
-[Step 1] Launch RamanSpectrumToolkit.exe (or run jws2csv.py) to open the window.
+[Step 1] Launch CrystalDataToolkit.exe (or run jws2csv.py) to open the window.
 [Step 2] Click [Add files] and choose the .jws you exported from the
   spectrometer; add a whole folder with [Add folder] if you like
   (searched recursively for .jws / .csv / .spc / .jdx / .txt / .xlsx).
@@ -92,36 +92,64 @@ Peaks were detected that should not be there
 2. Interface overview
 ============================================================
 
-The window is split in two: operations on the left, charts on the right.
+The window has three parts: a toolbar on top, operations on the left, charts on
+the right.
 
-Left side
-  [1. Choose files]   add files / add a folder / remove / clear, with the hint
-                     that .jws becomes data+chart and .csv becomes a chart
-  File list          multi-select works (Ctrl / Shift); the preview follows
-  [2. Output location] save next to the source file (recommended) or a folder
-  [3. Header and column names]  write a header row, custom or auto-detected
-                     column names, "skip existing CSV" to avoid overwriting
-  [4. Run log]       progress and per-file results
+Top toolbar (new in v2.8: the most common actions are one click away)
+  Open files (Ctrl+O)  Open folder (Ctrl+Shift+O) | Start conversion (F5) |
+  Save PNG (Ctrl+S) | Report | Structure view... (Ctrl+Shift+C) |
+  Online search... | Diffraction... (Ctrl+Shift+X) | Settings...
+  The right side shows "N of M selected"; hovering a button reveals its shortcut.
 
-Right side
-  [Chart settings]   X tick interval (integer, 200 by default), start tick,
-                     hide Y values, grid lines, title, figure size, show peak
-                     values, undo / clear manual peaks, restore auto peaks
-  Spectrum preview   up to 8 curves overlaid, [Clear view]
-  [Save preview as PNG]  saves the current view
+Left workbench (four tabs; frequent entries are one click away)
+  Files     everything below: file tree, output, header, log
+  Search    online spectrum search (ROD / RRUFF), identify an unknown spectrum,
+            online structure search, RRUFF data sources
+  Structure crystal structure view, diffraction simulation and matching,
+            rebuild the structure index
+  Analysis  peak fitting, pairing, clustering + PCA, 2D mapping, overlay,
+            waterfall, batch, report
 
-Menu bar
-  File      batch a folder..., export analysis report..., exit
-  Analysis  unknown-spectrum search (whole-library identification), peak
-            fitting, compare, peak-position search, similarity matrix,
-            clustering, 2D imaging, average, subtract, range replacement,
-            waterfall, multi-dataset overlay, spectrum comparison
-  Settings  advanced settings..., mineral info and Raman peak assignment...,
-            data folder..., clear manual peak annotations, restore deleted
-            automatic peaks, language
-  Database  search online databases (ROD / RRUFF)..., RRUFF data sources...,
-            open data folders
-  Help      guide (full manual)..., export the guide as TXT..., about
+Inside the Files tab (top to bottom)
+  (1) Files     tree with file name / type / size / status, plus add file /
+                add folder / remove / clear
+                - the Filter box narrows the visible rows only; the file list itself
+                  is untouched
+                - right-click: preview / show in Explorer / copy path / remove
+                - files and folders can be dragged onto the window
+                - [File -> Recent files] remembers the last 10 files
+  (2) Output    save next to the source, output folder, what to write
+  (3) Header    write a header row, auto-detect column names, X/Y column names
+  (4) Log       click the title to collapse it and give the list more room
+  Start conversion / progress bar / open output folder
+
+Right side (spectrum preview)
+  Preview selection  Open CSV  CSV to image  Save PNG  Clear  Structure view...
+  Chart settings (collapsed by default; click to expand): tick step, start tick,
+      show Y values, grid, title, annotate peaks, show peak values,
+      minimum peak distance, advanced settings, undo/clear/restore peaks
+  The big canvas below:
+     - left click = add a manual peak; right click = delete the nearest peak
+     - wheel = zoom X around the cursor; Shift+wheel = zoom Y
+     - middle drag = pan; Ctrl+0 or [Fit to window] = reset
+     - hovering shows a crosshair with x / y readout
+
+Structure window export settings (bottom right)
+  Title / legend position (five choices) / style (ball, polyhedra, space-filling,
+  wireframe) / info line
+  Resolution: 1600x1200, 2400x1800, 3200x2400, 4800x3600
+  Legend text: type "O=oxygen; Si=silicon" to replace the legend labels
+
+Menus
+  File       add file / add folder / recent files / batch folder / export report /
+             crystal structure view / online structure search / diffraction / exit
+  Analysis   unknown-spectrum identification, pairing, peak fitting, peak search,
+             similarity matrix, clustering, 2D mapping, average, subtract,
+             interactive subtract, range replacement, waterfall, overlay, compare
+  Settings   advanced settings / mineral & peak library / data folder /
+             clear manual peaks / restore deleted auto peaks
+  Database   online search, RRUFF sources, library comparison, open data folder
+  Help       user guide / about
 
 ============================================================
 3. Supported formats
@@ -182,7 +210,7 @@ manually before publication.
 
 Every file the tool downloads or produces lives in ONE place:
 
-  <tool folder>/RamanSpectrumToolkit.exe
+  <tool folder>/CrystalDataToolkit.exe
               User_Guide.txt / 使用说明.txt   (this guide, in EN / ZH)
               assets/icon.png                 (app icon)
               <tool folder>/工具数据/
@@ -193,7 +221,7 @@ Every file the tool downloads or produces lives in ONE place:
 
 If the tool folder is not writable (for example C:\Program Files, or a
 read-only USB stick) the tool automatically uses
-  %LOCALAPPDATA%\拉曼光谱工具\工具数据
+  %LOCALAPPDATA%\晶体数据处理工具\工具数据
 so it never fails and never writes anywhere else.
 
 Managing it
@@ -818,7 +846,7 @@ My peaks are wider after irradiation
 Q1 Will data be written to another disk?
   No. Downloads (reference spectra and RRUFF packages), analysis results and
   reports all go to 工具数据 inside the tool folder (or to
-  %LOCALAPPDATA%\拉曼光谱工具\工具数据 when the tool folder is read-only). The
+  %LOCALAPPDATA%\晶体数据处理工具\工具数据 when the tool folder is read-only). The
   only exception is the conversion output, which by default goes next to your
   source file because that is usually what you want; change [2. Output location]
   if you prefer somewhere else.
